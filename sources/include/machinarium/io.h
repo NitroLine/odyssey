@@ -66,8 +66,6 @@ struct mm_io {
 	int attached;
 #ifdef HAVE_IO_URING
 	mm_machine_t *recv_machine;
-	/* Only RECV completions signal this condition. It has no peers. */
-	mm_cond_t recv_cond;
 #endif
 	int is_unix_socket;
 	int is_eventfd;

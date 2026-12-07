@@ -9,11 +9,13 @@ typedef struct {
 	enum {
 		MM_URING_RECV,
 		MM_URING_RECV_CANCEL,
+		MM_URING_WRITE_POLL,
+		MM_URING_WRITE_POLL_CANCEL,
 		MM_URING_POLL,
 		MM_URING_POLL_CANCEL
 	} kind;
 	union {
-		struct mm_bio_recv *recv;
+		struct mm_uring_socket *socket;
 		struct mm_uring_watch *watch;
 	} owner;
 } mm_uring_op_t;

@@ -65,6 +65,7 @@ void mm_bio_uring_prepare(mm_bio_uring_t *);
 void mm_bio_uring_shutdown(mm_bio_uring_t *);
 int mm_bio_socket_uring_attach(mm_io_t *, mm_bio_uring_t *);
 int mm_bio_socket_uring_detach(mm_io_t *);
+int mm_bio_socket_uring_wait(mm_io_t *, uint32_t, int events);
 void mm_bio_socket_uring_complete(const struct io_uring_cqe *);
 #endif
 

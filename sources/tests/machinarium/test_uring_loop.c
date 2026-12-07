@@ -71,7 +71,6 @@ static void read_after_timeout(void *arg)
 	test(machine_wait(foreign) == 0);
 	mm_bio_uring_t *owner = mm_uring_poll_owner(mm_self->loop.poll);
 	test(owner->outstanding == 1 && mm_list_empty(&owner->deferred));
-	test(mm_list_empty(&io->recv_cond.awaiters));
 
 	/* The second reader parks before the other coroutines get to run.
 	 * An eventfd wakes the writer; its socket write completes the RECV. */
@@ -93,6 +92,13 @@ static void read_after_timeout(void *arg)
 static void foreign_refill(void *arg)
 {
 	mm_io_t *io = arg;
+	mm_bio_t *socket = &io->bio_slots[MM_BIO_SOCKET];
+	struct iovec iov = { "x", 1 };
+	size_t processed = 1;
+	test(mm_bio_write(socket, "x", 1, &processed) == -1 &&
+	     machine_errno() == EXDEV && processed == 0);
+	test(mm_bio_writev(socket, &iov, 1, &processed) == -1 &&
+	     machine_errno() == EXDEV && processed == 0);
 	test(mm_io_buf_disable(io) == -1 && machine_errno() == EXDEV);
 	test(mm_io_buf_below_pending(io) == -1 && machine_errno() == EXDEV);
 	test(mm_io_buf_try_refill(io) == -1);
@@ -306,6 +312,229 @@ static void reclaim_after_stop(void *arg)
 	mm_io_free(socket.io);
 }
 
+static size_t fill_socket(int fd)
+{
+	int size = 4096;
+	test(setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)) == 0);
+	char buf[512] = { 0 };
+	size_t total = 0;
+	ssize_t n;
+	while ((n = write(fd, buf, sizeof(buf))) > 0) {
+		total += (size_t)n;
+	}
+	test(errno == EAGAIN && total > 0);
+	return total;
+}
+
+struct drain_socket {
+	int fd;
+	size_t padding;
+};
+
+static void drain_socket(void *arg)
+{
+	struct drain_socket *d = arg;
+	char buf[512];
+	size_t total = 0;
+	while (total < d->padding) {
+		size_t left = d->padding - total;
+		ssize_t n = read(d->fd, buf,
+				 left < sizeof(buf) ? left : sizeof(buf));
+		test(n > 0);
+		total += (size_t)n;
+	}
+}
+
+static void abandon_raw_write(void *arg)
+{
+	int *fd = arg;
+	mm_io_t *io = attach_reader(fd[0]);
+	struct drain_socket d = { fd[1], fill_socket(fd[0]) };
+	struct iovec iov[] = { { "a", 1 }, { "bc", 2 } };
+	size_t processed = 0;
+	mm_io_set_deadline(io, 0);
+	test(mm_io_writev(io, iov, 2, &processed) == -1 &&
+	     machine_errno() == EAGAIN && processed == 0);
+	test(mm_io_wait_deadline(io) == -1 && machine_errno() == ETIMEDOUT);
+
+	/* Let the loop submit while the socket is still full. The caller
+	 * has abandoned "abc" and will never retry that operation. */
+	machine_sleep(0);
+	drain_socket(&d);
+	mm_bio_uring_t *owner = mm_uring_poll_owner(mm_self->loop.poll);
+	uint64_t deadline = machine_time_ms() + 2000;
+	while (owner->outstanding || !mm_list_empty(&owner->deferred)) {
+		test(machine_time_ms() < deadline);
+		machine_sleep(0);
+	}
+	char buf[6];
+	test(read(fd[1], buf, sizeof(buf)) == -1 && errno == EAGAIN);
+	/* These are two new messages with identical bytes. */
+	test(mm_io_writev(io, iov, 2, &processed) == 3 && processed == 0);
+	test(mm_io_write(io, "abc", 3, NULL) == 3);
+	test(read(fd[1], buf, sizeof(buf)) == sizeof(buf));
+	test(memcmp(buf, "abcabc", sizeof(buf)) == 0);
+
+	/* A short write ends inside the second iovec. Only the caller
+	 * can send its suffix on a later attempt. */
+	static char payload[64 * 1024];
+	struct iovec large[] = { { "h", 1 }, { payload, sizeof(payload) } };
+	ssize_t n = mm_io_writev(io, large, 2, &processed);
+	test(n > 1 && (size_t)n < 1 + sizeof(payload) && processed == 0);
+	test(read(fd[1], buf, 1) == 1 && buf[0] == 'h');
+	d.padding = (size_t)n - 1;
+	drain_socket(&d);
+	test(owner->outstanding == 0 && mm_list_empty(&owner->deferred));
+	test(read(fd[1], buf, 1) == -1 && errno == EAGAIN);
+	test(mm_io_close(io) == 0);
+	mm_io_free(io);
+}
+
+enum { TRAFFIC_ROUNDS = 16 };
+
+struct socket_traffic {
+	mm_io_t *io;
+	int peer;
+	unsigned completed;
+	mm_cond_t started;
+};
+
+static int write_byte(mm_io_t *io, uint32_t timeout)
+{
+	machine_msg_t *msg = machine_msg_create(1);
+	test(msg != NULL);
+	*(char *)machine_msg_data(msg) = 'x';
+	return mm_io_write_msg(io, msg, timeout);
+}
+
+static void traffic_advanced(struct socket_traffic *t)
+{
+	if (++t->completed == 1) {
+		mm_cond_signal(&t->started);
+	}
+	machine_sleep(10);
+}
+
+static void write_after_drain(void *arg)
+{
+	struct socket_traffic *t = arg;
+	while (t->completed < TRAFFIC_ROUNDS) {
+		struct drain_socket d = { t->peer, fill_socket(t->io->fd) };
+		test(mm_io_write(t->io, "x", 1, NULL) == -1 &&
+		     machine_errno() == EAGAIN);
+		/* The peer runs once the writer has parked. It sends nothing. */
+		test(machine_coroutine_create(drain_socket, &d) >= 0);
+		test(mm_io_wait(t->io, 2000) == MM_COND_WAIT_OK);
+		test(mm_io_write(t->io, "x", 1, NULL) == 1);
+		char byte;
+		test(read(t->peer, &byte, 1) == 1 && byte == 'x');
+		traffic_advanced(t);
+	}
+}
+
+static void receive_from_peer(void *arg)
+{
+	struct socket_traffic *t = arg;
+	while (t->completed < TRAFFIC_ROUNDS) {
+		test(write(t->peer, "r", 1) == 1);
+		machine_msg_t *msg = mm_io_read_msg(t->io, 1, 2000);
+		test(msg != NULL && *(char *)machine_msg_data(msg) == 'r');
+		machine_msg_free(msg);
+		traffic_advanced(t);
+	}
+}
+
+static void directional_timeouts(void *arg)
+{
+	int *fd = arg;
+	struct socket_traffic t = { .io = attach_reader(fd[0]), .peer = fd[1] };
+	mm_cond_init(&t.started);
+	int64_t writer = machine_coroutine_create(write_after_drain, &t);
+	test(writer >= 0 && mm_cond_wait(&t.started, 2000) == MM_COND_WAIT_OK);
+	test(mm_io_read_msg(t.io, 1, 50) == NULL &&
+	     machine_errno() == ETIMEDOUT);
+	test(t.completed > 0 && t.completed < TRAFFIC_ROUNDS);
+	test(machine_join(writer) == 0);
+
+	fill_socket(fd[0]);
+	t.completed = 0;
+	int64_t reader = machine_coroutine_create(receive_from_peer, &t);
+	test(reader >= 0 && mm_cond_wait(&t.started, 2000) == MM_COND_WAIT_OK);
+	test(write_byte(t.io, 50) == -1 && machine_errno() == ETIMEDOUT);
+	test(t.completed > 0 && t.completed < TRAFFIC_ROUNDS);
+	test(machine_join(reader) == 0);
+	test(mm_io_close(t.io) == 0);
+	mm_io_free(t.io);
+}
+
+static void close_parked_io(void *arg)
+{
+	mm_io_t *io = arg;
+	machine_sleep(0);
+	mm_bio_uring_t *owner = mm_uring_poll_owner(mm_self->loop.poll);
+	test(owner->outstanding == 2 && mm_list_empty(&owner->deferred));
+	test(mm_io_close(io) == 0);
+	mm_io_free(io);
+}
+
+static void writer_until_close(void *arg)
+{
+	test(machine_coroutine_create(close_parked_io, arg) >= 0);
+	test(write_byte(arg, 2000) == -1 && machine_errno() == ECANCELED);
+}
+
+static void close_with_parked_waiters(void *arg)
+{
+	int *fd = arg;
+	mm_io_t *io = attach_reader(fd[0]);
+	fill_socket(fd[0]);
+	test(machine_coroutine_create(writer_until_close, io) >= 0);
+	test(mm_io_read_msg(io, 1, 2000) == NULL &&
+	     machine_errno() == ECANCELED);
+}
+
+static void notify_duplex_writer(void *arg)
+{
+	int fd = *(int *)arg;
+	test(write(fd, "r", 1) == 1);
+}
+
+static void detach_blocked_raw_writer(void *arg)
+{
+	int *fd = arg;
+	mm_io_t *io = attach_reader(fd[0]);
+	struct drain_socket d = { fd[1], fill_socket(fd[0]) };
+	test(mm_io_write(io, "x", 1, NULL) == -1 && machine_errno() == EAGAIN);
+	char byte;
+	test(mm_io_read(io, &byte, 1) == -1 && machine_errno() == EAGAIN);
+	test(machine_coroutine_create(notify_duplex_writer, &fd[1]) >= 0);
+	/* A general wait can receive the incoming byte with POLLOUT still pending. */
+	test(mm_io_wait(io, 2000) == MM_COND_WAIT_OK);
+	test(mm_io_read(io, &byte, 1) == 1 && byte == 'r');
+
+	mm_bio_uring_t *owner = mm_uring_poll_owner(mm_self->loop.poll);
+	test(owner->outstanding == 1 && mm_list_empty(&owner->deferred));
+	test(mm_io_detach(io) == -1 && machine_errno() == EBUSY);
+	/* A new writer can park before the poll cancellation completes. */
+	test(mm_io_write(io, "x", 1, NULL) == -1 && machine_errno() == EAGAIN);
+	test(mm_io_wait(io, 2000) == MM_COND_WAIT_OK);
+	uint64_t deadline = machine_time_ms() + 2000;
+	do {
+		machine_sleep(0);
+		if (mm_io_detach(io) == 0) {
+			break;
+		}
+		test(machine_errno() == EBUSY && machine_time_ms() < deadline);
+	} while (1);
+	test(owner->outstanding == 0 && mm_list_empty(&owner->deferred));
+	/* Detach did not require the peer to drain the send buffer. */
+	drain_socket(&d);
+	test(mm_io_write(io, "y", 1, NULL) == 1);
+	test(read(fd[1], &byte, 1) == 1 && byte == 'y');
+	test(mm_io_close(io) == 0);
+	mm_io_free(io);
+}
+
 static void run_machine(machine_coroutine_t entry)
 {
 	int fd[2];
@@ -322,6 +551,10 @@ static void run_machine(machine_coroutine_t entry)
 void machinarium_test_uring_loop(void)
 {
 	test(machinarium_init() == 0);
+	run_machine(abandon_raw_write);
+	run_machine(directional_timeouts);
+	run_machine(close_with_parked_waiters);
+	run_machine(detach_blocked_raw_writer);
 	run_machine(read_after_timeout);
 	run_machine(detach_before_step);
 	run_machine(buffered_read_owner);

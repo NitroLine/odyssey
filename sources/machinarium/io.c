@@ -391,7 +391,6 @@ int mm_io_attach_uring(mm_io_t *io)
 	if (mm_bio_socket_uring_attach(io, owner) == -1) {
 		return -1;
 	}
-	mm_cond_init(&io->recv_cond);
 	io->recv_machine = mm_self;
 	io->attached = MM_IO_ATTACHED_RECV;
 	return 0;
@@ -554,6 +553,33 @@ int mm_io_read_pending(mm_io_t *io)
 	return mm_bio_read_pending(io->bio);
 }
 
+static int mm_io_wait_for(mm_io_t *io, uint32_t timeout_ms, int events)
+{
+	if (mm_io_check_owner(io) == -1) {
+		return -1;
+	}
+	if (mm_unlikely(!io->attached)) {
+		abort();
+	}
+#ifdef HAVE_IO_URING
+	if (io->recv_machine) {
+		/* A TLS operation can block on the opposite socket direction. */
+		if (io->tls && events != (MM_R | MM_W)) {
+			int want = mm_bio_want(io->bio);
+			if (want == MM_IO_WANT_READ) {
+				events = MM_R;
+			} else if (want == MM_IO_WANT_WRITE) {
+				events = MM_W;
+			}
+		}
+		return mm_bio_socket_uring_wait(io, timeout_ms, events);
+	}
+#else
+	(void)events;
+#endif
+	return mm_cond_wait(&io->cond, timeout_ms);
+}
+
 static inline int read_msg_to(mm_io_t *io, machine_msg_t *msg, size_t size,
 			      uint32_t time_ms)
 {
@@ -584,7 +610,7 @@ static inline int read_msg_to(mm_io_t *io, machine_msg_t *msg, size_t size,
 		if (rc == -1) {
 			int errno_ = machine_errno();
 			if (machine_errno_retryable(errno_)) {
-				rc = mm_io_wait(io, time_ms);
+				rc = mm_io_wait_for(io, time_ms, MM_R);
 				if (rc == -1) {
 					return -1;
 				}
@@ -641,7 +667,7 @@ int mm_io_write_msg_no_free(mm_io_t *io, machine_msg_t *msg, uint32_t time_ms)
 		if (rc == -1) {
 			int errno_ = machine_errno();
 			if (machine_errno_retryable(errno_)) {
-				rc = mm_io_wait(io, time_ms);
+				rc = mm_io_wait_for(io, time_ms, MM_W);
 				if (rc == -1) {
 					goto error;
 				}
@@ -716,18 +742,7 @@ int mm_io_format_socket_addr(mm_io_t *io, char *buf, size_t buflen)
 
 int mm_io_wait(mm_io_t *io, uint32_t timeout_ms)
 {
-	if (mm_io_check_owner(io) == -1) {
-		return -1;
-	}
-	if (mm_unlikely(!io->attached)) {
-		abort();
-	}
-#ifdef HAVE_IO_URING
-	if (io->recv_machine) {
-		return mm_cond_wait(&io->recv_cond, timeout_ms);
-	}
-#endif
-	return mm_cond_wait(&io->cond, timeout_ms);
+	return mm_io_wait_for(io, timeout_ms, MM_R | MM_W);
 }
 
 void mm_io_set_peer(mm_io_t *io, mm_io_t *peer)
