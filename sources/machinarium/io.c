@@ -174,6 +174,9 @@ static inline int mm_io_buf_is_top(mm_io_t *io)
 
 int mm_io_set_tls(mm_io_t *io, machine_tls_t *tls, uint32_t timeout)
 {
+	if (mm_bio_check_write(io->bio, NULL) == -1) {
+		return -1;
+	}
 	if (io->tls) {
 		mm_errno_set(EINPROGRESS);
 		return -1;
@@ -214,11 +217,17 @@ int mm_io_is_tls(mm_io_t *io)
 
 int mm_io_set_compression(mm_io_t *io, char algorithm)
 {
+	if (mm_bio_check_write(io->bio, NULL) == -1) {
+		return -1;
+	}
 	return mm_bio_zpq_attach(io, algorithm);
 }
 
 int mm_io_buf_enable(mm_io_t *io, size_t write_size, size_t read_size)
 {
+	if (mm_bio_check_write(io->bio, NULL) == -1) {
+		return -1;
+	}
 	return mm_bio_buf_attach(io, write_size, read_size);
 }
 
@@ -455,6 +464,11 @@ int mm_io_verify(mm_io_t *io, char *common_name)
 
 int mm_io_socket_set(mm_io_t *io, int fd)
 {
+#ifdef HAVE_IO_URING
+	if (io->fd == -1) {
+		io->uring_write = MM_WRITE_IDLE;
+	}
+#endif
 	io->fd = fd;
 	int rc;
 	rc = mm_socket_set_nosigpipe(io->fd, 1);
@@ -647,6 +661,11 @@ int mm_io_write_msg_no_free(mm_io_t *io, machine_msg_t *msg, uint32_t time_ms)
 		mm_errno_set(ENOTCONN);
 		goto error;
 	}
+#ifdef HAVE_IO_URING
+	if (io->recv_machine && io->bio == &io->bio_slots[MM_BIO_SOCKET]) {
+		return mm_bio_socket_uring_write_msg(io, msg, time_ms);
+	}
+#endif
 
 	int total = 0;
 	char *src = machine_msg_data(msg);

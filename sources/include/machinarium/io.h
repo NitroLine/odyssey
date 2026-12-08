@@ -66,6 +66,12 @@ struct mm_io {
 	int attached;
 #ifdef HAVE_IO_URING
 	mm_machine_t *recv_machine;
+	/* A failed whole-message write cannot report a partial byte count. */
+	enum {
+		MM_WRITE_IDLE,
+		MM_WRITE_MESSAGE,
+		MM_WRITE_INCOMPLETE
+	} uring_write;
 #endif
 	int is_unix_socket;
 	int is_eventfd;
@@ -149,6 +155,9 @@ ssize_t mm_io_read(mm_io_t *, void *, size_t);
  *
  * mm_io_write_msg writes the whole message and frees it.
  * mm_io_write_msg_no_free leaves the message intact.
+ * The explicitly attached uring socket accepts one message writer at a
+ * time. After a failed message with partial or unknown progress, writes
+ * on that connection fail with ECANCELED to prevent replaying a prefix.
  */
 machine_msg_t *mm_io_read_msg(mm_io_t *, size_t, uint32_t time_ms);
 int mm_io_write_msg(mm_io_t *, machine_msg_t *, uint32_t time_ms);

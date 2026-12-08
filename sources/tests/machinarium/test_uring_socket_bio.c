@@ -1,5 +1,6 @@
 #include <dirent.h>
 #include <liburing.h>
+#include <poll.h>
 #include <machinarium/bio.h>
 #include <machinarium/machine.h>
 #include <machinarium/uring_loop.h>
@@ -431,6 +432,57 @@ static void test_detach_preserves_error(mm_bio_uring_t *owner)
 	test(close(writer) == 0);
 }
 
+static void submit_gated_send(void *arg)
+{
+	mm_io_t *io = arg;
+	mm_bio_uring_t *owner = mm_uring_poll_owner(mm_self->loop.poll);
+	struct io_uring_sqe *gate = io_uring_get_sqe(owner->ring);
+	test(gate != NULL);
+	io_uring_prep_poll_add(gate, io->fd, POLLIN);
+	gate->flags |= IOSQE_IO_LINK;
+	io_uring_sqe_set_data(gate, NULL);
+	/* SEND cannot access its buffer until the peer opens this gate. */
+	submit_bio(owner, 2);
+}
+
+static void test_late_send(mm_bio_uring_t *owner)
+{
+	int peer;
+	mm_io_t *io = create_pair(&peer);
+	test(mm_io_attach_uring(io) == 0);
+	machine_msg_t *msg = machine_msg_create(3);
+	test(msg != NULL);
+	memcpy(machine_msg_data(msg), "abc", 3);
+	test(machine_coroutine_create(submit_gated_send, io) >= 0);
+	test(mm_io_write_msg_no_free(io, msg, 20) == -1 &&
+	     machine_errno() == ETIMEDOUT);
+	memset(machine_msg_data(msg), 'z', 3);
+	machine_msg_free(msg);
+	test(owner->outstanding == 1 && io_uring_cq_ready(owner->ring) == 0);
+	test(mm_io_write(io, "abc", 3, NULL) == -1 &&
+	     machine_errno() == ECANCELED);
+	expect_busy_detach(io);
+	test(mm_io_close(io) == 0);
+	mm_io_free(io);
+
+	test(write(peer, "r", 1) == 1);
+	for (int i = 0; i < 2; i++) {
+		struct io_uring_cqe *cqe = wait_cqe(owner->ring);
+		if (io_uring_cqe_get_data(cqe)) {
+			test(cqe->res == 3);
+			mm_bio_socket_uring_complete(cqe);
+		} else {
+			test(cqe->res == POLLIN);
+		}
+		io_uring_cqe_seen(owner->ring, cqe);
+	}
+	test(owner->outstanding == 0);
+	char data[6];
+	test(read(peer, data, sizeof(data)) == 3 &&
+	     memcmp(data, "abc", 3) == 0);
+	test(close(peer) == 0);
+}
+
 static void test_detach(void *arg)
 {
 	(void)arg;
@@ -439,6 +491,7 @@ static void test_detach(void *arg)
 	test_detach_read_wins(owner, 0);
 	test_close_during_detach(owner);
 	test_detach_preserves_error(owner);
+	test_late_send(owner);
 }
 
 static void test_socket_bio(void *arg)

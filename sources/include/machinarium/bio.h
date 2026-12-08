@@ -66,6 +66,7 @@ void mm_bio_uring_shutdown(mm_bio_uring_t *);
 int mm_bio_socket_uring_attach(mm_io_t *, mm_bio_uring_t *);
 int mm_bio_socket_uring_detach(mm_io_t *);
 int mm_bio_socket_uring_wait(mm_io_t *, uint32_t, int events);
+int mm_bio_socket_uring_write_msg(mm_io_t *, machine_msg_t *, uint32_t);
 void mm_bio_socket_uring_complete(const struct io_uring_cqe *);
 #endif
 
@@ -86,15 +87,44 @@ static inline ssize_t mm_bio_read(mm_bio_t *bio, void *buf, size_t size)
 	return bio->methods->read(bio, buf, size);
 }
 
+static inline int mm_bio_check_write(mm_bio_t *bio, size_t *processed)
+{
+#ifdef HAVE_IO_URING
+	/* Applies to the same connection even after replacing its socket BIO. */
+	if (mm_io_check_owner(bio->io) == 0) {
+		if (mm_likely(bio->io->uring_write == MM_WRITE_IDLE)) {
+			return 0;
+		}
+		mm_errno_set(bio->io->uring_write == MM_WRITE_MESSAGE ?
+				     EBUSY :
+				     ECANCELED);
+	}
+	if (processed) {
+		*processed = 0;
+	}
+	return -1;
+#else
+	(void)bio;
+	(void)processed;
+	return 0;
+#endif
+}
+
 static inline ssize_t mm_bio_write(mm_bio_t *bio, const void *buf, size_t size,
 				   size_t *processed)
 {
+	if (mm_bio_check_write(bio, processed) == -1) {
+		return -1;
+	}
 	return bio->methods->write(bio, buf, size, processed);
 }
 
 static inline ssize_t mm_bio_writev(mm_bio_t *bio, const struct iovec *iov,
 				    int iovcnt, size_t *processed)
 {
+	if (mm_bio_check_write(bio, processed) == -1) {
+		return -1;
+	}
 	return bio->methods->writev(bio, iov, iovcnt, processed);
 }
 

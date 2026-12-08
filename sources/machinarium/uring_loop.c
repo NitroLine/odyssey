@@ -168,6 +168,7 @@ static int mm_uring_dispatch(struct io_uring_cqe *cqe)
 	switch (op->kind) {
 	case MM_URING_RECV:
 	case MM_URING_RECV_CANCEL:
+	case MM_URING_SEND:
 	case MM_URING_WRITE_POLL:
 	case MM_URING_WRITE_POLL_CANCEL:
 		mm_bio_socket_uring_complete(cqe);
