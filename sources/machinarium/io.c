@@ -297,6 +297,10 @@ MACHINE_API void mm_io_free(mm_io_t *obj)
 	if (mm_io_check_owner(io) == -1) {
 		return;
 	}
+	if (mm_bio_socket_transport_attached(io)) {
+		mm_errno_set(EBUSY);
+		return;
+	}
 	mm_errno_set(0);
 	mm_bio_free_chain(io->bio);
 	mm_tls_free(io);
@@ -465,6 +469,10 @@ int mm_io_verify(mm_io_t *io, char *common_name)
 int mm_io_socket_set(mm_io_t *io, int fd)
 {
 #ifdef HAVE_IO_URING
+	if (mm_bio_socket_transport_attached(io)) {
+		mm_errno_set(EBUSY);
+		return -1;
+	}
 	if (io->fd == -1) {
 		io->uring_write = MM_WRITE_IDLE;
 	}
@@ -502,6 +510,10 @@ int mm_io_socket_set(mm_io_t *io, int fd)
 
 int mm_io_socket(mm_io_t *io, struct sockaddr *sa)
 {
+	if (mm_bio_socket_transport_attached(io)) {
+		mm_errno_set(EBUSY);
+		return -1;
+	}
 	if (sa->sa_family == AF_UNIX) {
 		io->is_unix_socket = 1;
 	}

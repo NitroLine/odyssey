@@ -8,6 +8,7 @@
 #include <errno.h>
 
 #include <machinarium/machinarium.h>
+#include <machinarium/bio.h>
 #include <machinarium/fd.h>
 #include <machinarium/io.h>
 #include <machinarium/machine.h>
@@ -22,7 +23,7 @@ static int mm_connect(mm_io_t *io, struct sockaddr *sa, uint32_t time_ms)
 		mm_errno_set(EINPROGRESS);
 		return -1;
 	}
-	if (io->connected) {
+	if (io->connected || mm_bio_socket_transport_attached(io)) {
 		mm_errno_set(EINPROGRESS);
 		return -1;
 	}

@@ -5,7 +5,6 @@
  */
 
 #include <errno.h>
-#include <fcntl.h>
 #include <liburing.h>
 #include <poll.h>
 #include <string.h>
@@ -43,7 +42,7 @@ struct mm_uring_socket {
 	int poll_result; /* one-shot readiness or negative errno, until retry */
 	mm_list_t waiters;
 	mm_io_t *io;
-	int fd;
+	int closing_fd; /* owned only after mm_io_close with pending operations */
 	enum { CANCEL_NONE, CANCEL_REQUESTED, CANCEL_SUCCEEDED } cancel;
 	bool ready;
 	int result;
@@ -72,7 +71,7 @@ void mm_bio_uring_prepare(mm_bio_uring_t *owner)
 		mm_uring_socket_t *socket = req->op.owner.socket;
 		switch (req->op.kind) {
 		case MM_URING_RECV:
-			io_uring_prep_recv(sqe, socket->fd, socket->buf,
+			io_uring_prep_recv(sqe, socket->io->fd, socket->buf,
 					   sizeof(socket->buf), 0);
 			break;
 		case MM_URING_RECV_CANCEL:
@@ -80,12 +79,12 @@ void mm_bio_uring_prepare(mm_bio_uring_t *owner)
 			break;
 		case MM_URING_SEND:
 			/* Backpressure is handled by the existing one-shot POLLOUT. */
-			io_uring_prep_send(sqe, socket->fd, socket->send.buf,
-					   socket->send.len,
+			io_uring_prep_send(sqe, socket->io->fd,
+					   socket->send.buf, socket->send.len,
 					   MSG_NOSIGNAL | MSG_DONTWAIT);
 			break;
 		case MM_URING_WRITE_POLL:
-			io_uring_prep_poll_add(sqe, socket->fd, POLLOUT);
+			io_uring_prep_poll_add(sqe, socket->io->fd, POLLOUT);
 			break;
 		case MM_URING_WRITE_POLL_CANCEL:
 			io_uring_prep_cancel(sqe, &socket->poll_req.op, 0);
@@ -292,7 +291,9 @@ static void mm_bio_uring_socket_destroy(mm_uring_socket_t *socket)
 {
 	assert(!mm_bio_socket_busy(socket));
 	mm_free(socket->send.buf);
-	close(socket->fd);
+	if (socket->closing_fd != -1) {
+		close(socket->closing_fd);
+	}
 	mm_free(socket);
 }
 
@@ -441,19 +442,29 @@ static void mm_bio_uring_socket_unbind(mm_bio_t *bio)
 	mm_bio_init(bio, &mm_bio_socket_methods, bio->io, NULL);
 }
 
-static void mm_bio_uring_socket_free(mm_bio_t *bio)
+static void mm_bio_uring_socket_release(mm_bio_t *bio, bool closing)
 {
 	mm_uring_socket_t *socket = bio->state;
 	mm_bio_socket_wakeup(socket, MM_CLOSE);
 	if (socket->io->uring_write == MM_WRITE_MESSAGE) {
 		mm_bio_send_finish(socket, false);
 	}
-	mm_bio_uring_socket_unbind(bio);
 	mm_bio_recv_cancel(socket);
 	mm_bio_write_poll_cancel(socket);
+	mm_bio_uring_socket_unbind(bio);
 	if (!mm_bio_socket_busy(socket)) {
 		mm_bio_uring_socket_destroy(socket);
+		return;
 	}
+	if (closing) {
+		socket->closing_fd = bio->io->fd;
+		bio->io->fd = -1;
+	}
+}
+
+static void mm_bio_uring_socket_free(mm_bio_t *bio)
+{
+	mm_bio_uring_socket_release(bio, false);
 }
 
 int mm_bio_socket_uring_detach(mm_io_t *io)
@@ -652,6 +663,15 @@ static const mm_bio_methods_t mm_bio_uring_socket_methods = {
 	.free = mm_bio_uring_socket_free,
 };
 
+void mm_bio_socket_uring_close(mm_bio_t *bio)
+{
+	if (bio->methods == &mm_bio_uring_socket_methods) {
+		mm_bio_uring_socket_release(bio, true);
+	} else {
+		mm_bio_free(bio);
+	}
+}
+
 int mm_bio_socket_uring_attach(mm_io_t *io, mm_bio_uring_t *owner)
 {
 	mm_bio_t *bio = &io->bio_slots[MM_BIO_SOCKET];
@@ -659,17 +679,15 @@ int mm_bio_socket_uring_attach(mm_io_t *io, mm_bio_uring_t *owner)
 		mm_errno_set(EINPROGRESS);
 		return -1;
 	}
+	if (io->fd < 0) {
+		mm_errno_set(EBADF);
+		return -1;
+	}
 	mm_uring_socket_t *socket = mm_calloc(1, sizeof(*socket));
 	if (socket == NULL) {
 		return -1;
 	}
-	/* A prepared SQE names its fd by number until submission. */
-	socket->fd = fcntl(io->fd, F_DUPFD_CLOEXEC, 0);
-	if (socket->fd == -1) {
-		mm_errno_set(errno);
-		mm_free(socket);
-		return -1;
-	}
+	socket->closing_fd = -1;
 	mm_list_init(&socket->waiters);
 	socket->poll_req.op = (mm_uring_op_t){ .kind = MM_URING_WRITE_POLL,
 					       .owner.socket = socket };
@@ -691,8 +709,8 @@ int mm_bio_socket_uring_attach(mm_io_t *io, mm_bio_uring_t *owner)
 
 void mm_bio_uring_shutdown(mm_bio_uring_t *owner)
 {
-	/* A stopped machine may still own open sockets. Unlink their BIOs
-	 * before draining, so a late CQE cannot wake a stopped coroutine. */
+	/* Unlink before draining so a late CQE cannot wake a stopped coroutine.
+	 * The caller can reclaim a live handle and its fd after joining the worker. */
 	while (!mm_list_empty(&owner->sockets)) {
 		mm_uring_socket_t *socket = mm_container_of(
 			owner->sockets.next, mm_uring_socket_t, socket_link);

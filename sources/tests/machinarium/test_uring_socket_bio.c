@@ -1,4 +1,5 @@
 #include <dirent.h>
+#include <fcntl.h>
 #include <liburing.h>
 #include <poll.h>
 #include <machinarium/bio.h>
@@ -7,6 +8,8 @@
 #include <tests/odyssey_test.h>
 
 enum { RING_SIZE = 8 };
+
+static int count_open_fds(void);
 
 struct peer {
 	struct io_uring ring;
@@ -129,7 +132,7 @@ static void test_timeout(struct peer *p)
 }
 
 /* Exercise both delivery orders with real CQEs, independent of kernel order. */
-static void complete_cancel(struct io_uring *ring, int recv_result,
+static void complete_cancel(struct io_uring *ring, int fd, int recv_result,
 			    int cancel_result, int cancel_first)
 {
 	struct __kernel_timespec timeout = { .tv_sec = 2 };
@@ -142,56 +145,42 @@ static void complete_cancel(struct io_uring *ring, int recv_result,
 	test(cqes[1 - cancel]->res == recv_result);
 	int first = cancel_first ? cancel : 1 - cancel;
 	mm_bio_socket_uring_complete(cqes[first]);
+	test(fcntl(fd, F_GETFD) != -1);
 	mm_bio_socket_uring_complete(cqes[1 - first]);
 	io_uring_cq_advance(ring, 2);
 }
 
-static void test_close(struct peer *p, int submit_first)
+enum recv_stage { RECV_DEFERRED, RECV_SUBMITTED, RECV_COMPLETED };
+
+static void test_close(struct peer *p, enum recv_stage stage)
 {
 	p->io = open_pair(p, &p->writer);
+	int fd = p->io->fd;
 	expect_blocked(p->io);
 	test(!mm_list_empty(&p->owner.deferred));
 	test(io_uring_sq_ready(&p->ring) == 0);
-	if (submit_first) {
+	if (stage != RECV_DEFERRED) {
 		submit_bio(&p->owner, 1);
 	}
-	test(mm_io_close(p->io) == 0);
-	mm_io_free(p->io);
-	if (submit_first) {
-		/* The peer stays open and silent until the original RECV is reaped. */
-		submit_bio(&p->owner, 1);
-		complete_cancel(&p->ring, -ECANCELED, 0, 1);
-	}
-	/* Closing before prepare withdraws RECV without acquiring any SQE. */
-	expect_no_queued_bio(&p->owner);
-	test(p->owner.outstanding == 0);
-	test(close(p->writer) == 0);
-}
-
-static void test_free(struct peer *p, int receive_first)
-{
-	p->io = open_pair(p, &p->writer);
-	int saved = p->io->fd;
-	expect_blocked(p->io);
-	submit_bio(&p->owner, 1);
-	if (receive_first) {
-		/* Leave the completed RECV undispatched until after free. */
+	if (stage == RECV_COMPLETED) {
 		test(write(p->writer, "a", 1) == 1);
 		test(wait_cqe(&p->ring)->res == 1);
 	}
+	test(mm_io_close(p->io) == 0);
+	test(p->io->fd == -1 && p->io->handle.fd == -1);
 	mm_io_free(p->io);
-	char byte;
-	test(write(saved, "x", 1) == 1);
-	test(read(p->writer, &byte, 1) == 1 && byte == 'x');
-	submit_bio(&p->owner, 1);
-	if (receive_first) {
-		complete_cancel(&p->ring, 1, -ENOENT, 0);
-	} else {
-		complete_cancel(&p->ring, -ECANCELED, 0, 1);
+	if (stage != RECV_DEFERRED) {
+		submit_bio(&p->owner, 1);
+		if (stage == RECV_COMPLETED) {
+			complete_cancel(&p->ring, fd, 1, -ENOENT, 0);
+		} else {
+			complete_cancel(&p->ring, fd, -ECANCELED, 0, 1);
+		}
 	}
-	test(write(p->writer, "y", 1) == 1);
-	test(read(saved, &byte, 1) == 1 && byte == 'y');
-	test(close(saved) == 0);
+	test(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+	/* Closing before prepare withdraws RECV without acquiring any SQE. */
+	expect_no_queued_bio(&p->owner);
+	test(p->owner.outstanding == 0);
 	test(close(p->writer) == 0);
 }
 
@@ -226,13 +215,14 @@ static void test_full_sq(struct peer *p)
 	complete(p, 1);
 	test(close(writer) == 0);
 	/* This CANCEL must wait for SQ space while its peer stays silent. */
+	int fd = readers[0]->fd;
 	test(mm_io_close(readers[0]) == 0);
 	mm_io_free(readers[0]);
 	test(io_uring_submit(&p->ring) == RING_SIZE);
 	test(io_uring_cq_ready(&p->ring) == 0);
 	/* Prepare the ninth RECV and the first reader's CANCEL together. */
 	submit_bio(&p->owner, 2);
-	complete_cancel(&p->ring, -ECANCELED, 0, 0);
+	complete_cancel(&p->ring, fd, -ECANCELED, 0, 0);
 	test(close(writers[0]) == 0);
 	for (int i = 1; i <= RING_SIZE; i++) {
 		char sent = 'a' + i;
@@ -381,20 +371,84 @@ static void test_detach_read_wins(mm_bio_uring_t *owner, int cancel_first)
 	test(close(writer) == 0);
 }
 
+static void test_free_requires_detach(mm_bio_uring_t *owner)
+{
+	int peer;
+	mm_io_t *io = create_pair(&peer);
+	int fd = io->fd;
+	test(mm_io_attach_uring(io) == 0);
+	expect_blocked(io);
+	mm_bio_uring_prepare(owner);
+	test(io_uring_sq_ready(owner->ring) == 1);
+	mm_io_free(io);
+	test(machine_errno() == EBUSY);
+
+	/* The rejected free leaves the prepared RECV attached to this socket. */
+	test(write(peer, "a", 1) == 1);
+	submit_bio(owner, 1);
+	complete_bio(owner->ring, 1);
+	char byte;
+	test(mm_io_read(io, &byte, 1) == 1 && byte == 'a');
+	mm_io_free(io);
+	test(machine_errno() == EBUSY);
+	test(mm_io_detach(io) == 0);
+	mm_io_free(io);
+	test(machine_errno() == 0);
+	test(write(peer, "b", 1) == 1);
+	test(read(fd, &byte, 1) == 1 && byte == 'b');
+	test(close(fd) == 0);
+	test(close(peer) == 0);
+}
+
 static void test_close_during_detach(mm_bio_uring_t *owner)
 {
 	int writer;
 	mm_io_t *io = create_pair(&writer);
+	int fd = io->fd;
+	int before = count_open_fds();
 	test(mm_io_attach_uring(io) == 0);
+	test(count_open_fds() == before);
 	/* A prepared RECV needs cancellation. Closing during detach must share it. */
 	expect_blocked(io);
 	mm_bio_uring_prepare(owner);
 	expect_busy_detach(io);
 	test(mm_io_close(io) == 0);
+	test(io->fd == -1 && io->handle.fd == -1);
 	mm_io_free(io);
+	/* The unsubmitted RECV still names the original socket by number. */
+	test(fcntl(fd, F_GETFD) != -1);
 	submit_bio(owner, 2);
-	complete_cancel(owner->ring, -ECANCELED, 0, 1);
+	complete_cancel(owner->ring, fd, -ECANCELED, 0, 1);
+	test(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
 	test(close(writer) == 0);
+}
+
+static void test_replace_after_eof(mm_bio_uring_t *owner)
+{
+	int peer;
+	mm_io_t *io = create_pair(&peer);
+	int fd = io->fd;
+	test(mm_io_attach_uring(io) == 0);
+	test(shutdown(peer, SHUT_WR) == 0);
+	expect_blocked(io);
+	submit_bio(owner, 1);
+	complete_bio(owner->ring, 0);
+	char byte;
+	test(mm_io_read(io, &byte, 1) == 0 && !mm_io_connected(io));
+
+	/* EOF leaves the old socket attached until detach or close. */
+	test(mm_io_socket_set(io, peer) == -1 && machine_errno() == EBUSY);
+	struct sockaddr sa = { .sa_family = AF_UNSPEC };
+	test(mm_io_socket(io, &sa) == -1 && machine_errno() == EBUSY);
+	test(mm_io_bind(io, &sa, 0) == -1 && machine_errno() == EINPROGRESS);
+	test(mm_io_connect(io, &sa, 0) == -1 && machine_errno() == EINPROGRESS);
+	test(io->fd == fd && io->handle.fd == fd);
+	test(mm_io_detach(io) == 0);
+	test(write(fd, "s", 1) == 1);
+	test(read(peer, &byte, 1) == 1 && byte == 's');
+	test(mm_io_close(io) == 0);
+	mm_io_free(io);
+	test(close(peer) == 0);
 }
 
 static void test_detach_preserves_error(mm_bio_uring_t *owner)
@@ -449,6 +503,7 @@ static void test_late_send(mm_bio_uring_t *owner)
 {
 	int peer;
 	mm_io_t *io = create_pair(&peer);
+	int fd = io->fd;
 	test(mm_io_attach_uring(io) == 0);
 	machine_msg_t *msg = machine_msg_create(3);
 	test(msg != NULL);
@@ -464,6 +519,7 @@ static void test_late_send(mm_bio_uring_t *owner)
 	expect_busy_detach(io);
 	test(mm_io_close(io) == 0);
 	mm_io_free(io);
+	test(fcntl(fd, F_GETFD) != -1);
 
 	test(write(peer, "r", 1) == 1);
 	for (int i = 0; i < 2; i++) {
@@ -477,6 +533,7 @@ static void test_late_send(mm_bio_uring_t *owner)
 		io_uring_cqe_seen(owner->ring, cqe);
 	}
 	test(owner->outstanding == 0);
+	test(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
 	char data[6];
 	test(read(peer, data, sizeof(data)) == 3 &&
 	     memcmp(data, "abc", 3) == 0);
@@ -489,7 +546,9 @@ static void test_detach(void *arg)
 	mm_bio_uring_t *owner = mm_uring_poll_owner(mm_self->loop.poll);
 	test_detach_read_wins(owner, 1);
 	test_detach_read_wins(owner, 0);
+	test_free_requires_detach(owner);
 	test_close_during_detach(owner);
+	test_replace_after_eof(owner);
 	test_detach_preserves_error(owner);
 	test_late_send(owner);
 }
@@ -502,10 +561,9 @@ static void test_socket_bio(void *arg)
 	test(errno == 0);
 	mm_bio_uring_init(&p.owner, &p.ring);
 	test_timeout(&p);
-	test_close(&p, 1);
-	test_close(&p, 0);
-	test_free(&p, 0);
-	test_free(&p, 1);
+	test_close(&p, RECV_DEFERRED);
+	test_close(&p, RECV_SUBMITTED);
+	test_close(&p, RECV_COMPLETED);
 	test_full_sq(&p);
 	test_recv_error(&p);
 	test_read_ready(&p);

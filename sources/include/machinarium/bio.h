@@ -47,6 +47,13 @@ extern const mm_bio_methods_t mm_bio_tls_methods;
 extern const mm_bio_methods_t mm_bio_zpq_methods;
 extern const mm_bio_methods_t mm_bio_buf_methods;
 
+/* An attached transport may still have SQEs that name the current fd,
+ * including after EOF has cleared io->connected. */
+static inline int mm_bio_socket_transport_attached(const mm_io_t *io)
+{
+	return io->bio_slots[MM_BIO_SOCKET].methods != &mm_bio_socket_methods;
+}
+
 #ifdef HAVE_IO_URING
 #include <machinarium/list.h>
 
@@ -65,6 +72,7 @@ void mm_bio_uring_prepare(mm_bio_uring_t *);
 void mm_bio_uring_shutdown(mm_bio_uring_t *);
 int mm_bio_socket_uring_attach(mm_io_t *, mm_bio_uring_t *);
 int mm_bio_socket_uring_detach(mm_io_t *);
+void mm_bio_socket_uring_close(mm_bio_t *);
 int mm_bio_socket_uring_wait(mm_io_t *, uint32_t, int events);
 int mm_bio_socket_uring_write_msg(mm_io_t *, machine_msg_t *, uint32_t);
 void mm_bio_socket_uring_complete(const struct io_uring_cqe *);

@@ -138,6 +138,8 @@ static inline int mm_io_check_peer(mm_io_t *io)
 }
 
 mm_io_t *mm_io_create(void);
+/* Close or successfully detach a uring socket first. On the owning worker,
+ * mm_io_free leaves an attached handle intact and sets EBUSY. */
 void mm_io_free(mm_io_t *);
 
 int mm_io_socket_set(mm_io_t *, int);

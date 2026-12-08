@@ -311,6 +311,9 @@ static void reclaim_after_stop(void *arg)
 	char byte;
 	test(mm_io_read(socket.io, &byte, 1) == -1);
 	test(machine_errno() == ECANCELED);
+	test(socket.io->fd == fd[0]);
+	test(write(fd[1], "s", 1) == 1);
+	test(read(socket.io->fd, &byte, 1) == 1 && byte == 's');
 	test(mm_io_close(socket.io) == 0);
 	mm_io_free(socket.io);
 }
