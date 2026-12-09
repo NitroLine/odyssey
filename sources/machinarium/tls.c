@@ -69,7 +69,8 @@ static long mm_tls_bio_ctrl(BIO *bio, int cmd, long num, void *ptr)
 	(void)ptr;
 	switch (cmd) {
 	case BIO_CTRL_FLUSH:
-		/* The socket transport holds no buffered ciphertext. */
+		/* The transport owns all ciphertext accepted by this adapter.
+		 * mm_io_flush() reports when it has drained. */
 		return 1;
 	case BIO_CTRL_EOF: {
 		mm_bio_t *transport = BIO_get_data(bio);

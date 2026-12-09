@@ -7,6 +7,7 @@
  */
 
 #include <openssl/ssl.h>
+#include <stdbool.h>
 
 #include <machinarium/machinarium.h>
 
@@ -66,12 +67,10 @@ struct mm_io {
 	int attached;
 #ifdef HAVE_IO_URING
 	mm_machine_t *recv_machine;
-	/* A failed whole-message write cannot report a partial byte count. */
-	enum {
-		MM_WRITE_IDLE,
-		MM_WRITE_MESSAGE,
-		MM_WRITE_INCOMPLETE
-	} uring_write;
+	bool uring_writer_waiting;
+	/* Late SEND error or ECANCELED when replaying a message could duplicate
+	 * a prefix. Both belong to this fd even after the socket BIO is replaced. */
+	int uring_write_error;
 #endif
 	int is_unix_socket;
 	int is_eventfd;

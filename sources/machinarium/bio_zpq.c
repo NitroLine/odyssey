@@ -76,8 +76,7 @@ static int mm_bio_zpq_read_pending(mm_bio_t *bio)
 
 static int mm_bio_zpq_write_pending(mm_bio_t *bio)
 {
-	/* number of bytes held by the compressor, 0 when empty */
-	return (int)mm_zpq_buffered_tx(bio->state);
+	return mm_bio_total_write_pending(bio, mm_zpq_buffered_tx(bio->state));
 }
 
 /*

@@ -102,6 +102,7 @@ extern void machinarium_test_tls0(void);
 extern void machinarium_test_tls_socket_bio(void);
 #ifdef HAVE_IO_URING
 extern void machinarium_test_uring_socket_bio(void);
+extern void machinarium_test_uring_tls_socket_bio(void);
 extern void machinarium_test_uring_loop(void);
 #endif
 extern void machinarium_test_tls_verify_error(void);
@@ -262,6 +263,7 @@ int main(int argc, char *argv[])
 	odyssey_test(machinarium_test_tls_socket_bio);
 #ifdef HAVE_IO_URING
 	odyssey_test(machinarium_test_uring_socket_bio);
+	odyssey_test(machinarium_test_uring_tls_socket_bio);
 	odyssey_test(machinarium_test_uring_loop);
 #endif
 	odyssey_test(machinarium_test_tls_verify_error);

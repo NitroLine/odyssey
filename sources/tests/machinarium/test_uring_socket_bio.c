@@ -486,6 +486,101 @@ static void test_detach_preserves_error(mm_bio_uring_t *owner)
 	test(close(writer) == 0);
 }
 
+static struct io_uring_sqe *last_sqe(struct io_uring *ring)
+{
+	struct io_uring_sq *sq = &ring->sq;
+	return &sq->sqes[(sq->sqe_tail - 1) & *sq->kring_mask];
+}
+
+static struct io_uring_sqe *prepare_send(mm_bio_uring_t *owner, size_t len)
+{
+	mm_bio_uring_prepare(owner);
+	test(owner->outstanding == 1 && io_uring_sq_ready(owner->ring) == 1);
+	test(mm_list_empty(&owner->deferred));
+	struct io_uring_sqe *sqe = last_sqe(owner->ring);
+	test(sqe->opcode == IORING_OP_SEND && sqe->len == len);
+	return sqe;
+}
+
+static void test_buffered_send(mm_bio_uring_t *owner)
+{
+	int peer;
+	mm_io_t *io = create_pair(&peer);
+	test(mm_io_attach_uring(io) == 0);
+	char input[] = "ABCDEF";
+	struct iovec iov[] = { { input + 3, 2 }, { input + 5, 1 } };
+	size_t processed = 0;
+	test(mm_io_write(io, input, 3, &processed) == 3 && processed == 0);
+	test(mm_io_writev(io, iov, 2, &processed) == 3 && processed == 0);
+	memset(input, 'x', 6);
+	test(mm_io_write_pending(io) == 6);
+	test(mm_io_flush(io) == -1 && machine_errno() == EAGAIN);
+	test(io_uring_sq_ready(owner->ring) == 0);
+	expect_busy_detach(io);
+
+	/* Limit the real SEND to ABCD, ending inside the first iovec. */
+	prepare_send(owner, 6)->len = 4;
+	test(io_uring_submit(owner->ring) == 1);
+	complete_bio(owner->ring, 4);
+	test(mm_io_write_pending(io) == 2);
+	test(mm_io_flush(io) == -1 && machine_errno() == EAGAIN);
+	prepare_send(owner, 2); /* EF was requeued by the CQE alone. */
+
+	/* Moving EF to the front to append GHIJKL would overwrite the SQE's
+	 * original two bytes, even though its address still looks valid. */
+	test(mm_io_write(io, "GHIJKL", 6, NULL) == 6);
+	test(mm_io_write_pending(io) == 8);
+	submit_bio(owner, 1);
+	complete_bio(owner->ring, 2);
+	test(mm_io_write_pending(io) == 6);
+	submit_bio(owner, 1);
+	complete_bio(owner->ring, 6);
+	test(mm_io_write_pending(io) == 0 && mm_io_flush(io) == 0);
+	expect_no_queued_bio(owner);
+	char buf[16];
+	test(read(peer, buf, sizeof(buf)) == 12 &&
+	     !memcmp(buf, "ABCDEFGHIJKL", 12));
+	test(read(peer, buf, sizeof(buf)) == -1 && errno == EAGAIN);
+	test(mm_io_detach(io) == 0);
+	test(mm_io_close(io) == 0);
+	mm_io_free(io);
+	test(close(peer) == 0);
+}
+
+static void test_buffer_full_and_send_error(mm_bio_uring_t *owner)
+{
+	int peer;
+	mm_io_t *io = create_pair(&peer);
+	test(mm_io_attach_uring(io) == 0);
+	static char payload[128 * 1024];
+	struct iovec iov[] = { { "x", 1 }, { payload, sizeof(payload) } };
+	size_t processed = 0;
+	ssize_t n = mm_io_writev(io, iov, 2, &processed);
+	test(n > 1 && n < (ssize_t)sizeof(payload) + 1 && processed == 0);
+	test(mm_io_write(io, "y", 1, &processed) == -1 &&
+	     machine_errno() == EAGAIN && processed == 0);
+	test(mm_io_write_pending(io) == n);
+	prepare_send(owner, n);
+	test(shutdown(peer, SHUT_RD) == 0);
+	test(io_uring_submit(owner->ring) == 1);
+	complete_bio(owner->ring, -EPIPE);
+	test(mm_io_flush(io) == -1 && machine_errno() == EPIPE);
+	test(mm_io_write(io, "z", 1, NULL) == -1 && machine_errno() == EPIPE);
+	expect_no_queued_bio(owner);
+	/* SHUT_RD on the peer still leaves the other direction open. */
+	expect_blocked(io);
+	test(write(peer, "r", 1) == 1);
+	submit_bio(owner, 1);
+	complete_bio(owner->ring, 1);
+	char byte;
+	test(mm_io_read(io, &byte, 1) == 1 && byte == 'r');
+	test(mm_io_detach(io) == 0);
+	test(mm_io_flush(io) == -1 && machine_errno() == EPIPE);
+	test(mm_io_close(io) == 0);
+	mm_io_free(io);
+	test(close(peer) == 0);
+}
+
 static void submit_gated_send(void *arg)
 {
 	mm_io_t *io = arg;
@@ -495,32 +590,16 @@ static void submit_gated_send(void *arg)
 	io_uring_prep_poll_add(gate, io->fd, POLLIN);
 	gate->flags |= IOSQE_IO_LINK;
 	io_uring_sqe_set_data(gate, NULL);
-	/* SEND cannot access its buffer until the peer opens this gate. */
-	submit_bio(owner, 2);
+	/* Only the prefix can reach the peer when it opens the gate. */
+	mm_bio_uring_prepare(owner);
+	struct io_uring_sqe *send = last_sqe(owner->ring);
+	test(send->opcode == IORING_OP_SEND && send->len == 6);
+	send->len = 3;
+	test(io_uring_submit(owner->ring) == 2);
 }
 
-static void test_late_send(mm_bio_uring_t *owner)
+static void complete_gated_send(mm_bio_uring_t *owner, int peer)
 {
-	int peer;
-	mm_io_t *io = create_pair(&peer);
-	int fd = io->fd;
-	test(mm_io_attach_uring(io) == 0);
-	machine_msg_t *msg = machine_msg_create(3);
-	test(msg != NULL);
-	memcpy(machine_msg_data(msg), "abc", 3);
-	test(machine_coroutine_create(submit_gated_send, io) >= 0);
-	test(mm_io_write_msg_no_free(io, msg, 20) == -1 &&
-	     machine_errno() == ETIMEDOUT);
-	memset(machine_msg_data(msg), 'z', 3);
-	machine_msg_free(msg);
-	test(owner->outstanding == 1 && io_uring_cq_ready(owner->ring) == 0);
-	test(mm_io_write(io, "abc", 3, NULL) == -1 &&
-	     machine_errno() == ECANCELED);
-	expect_busy_detach(io);
-	test(mm_io_close(io) == 0);
-	mm_io_free(io);
-	test(fcntl(fd, F_GETFD) != -1);
-
 	test(write(peer, "r", 1) == 1);
 	for (int i = 0; i < 2; i++) {
 		struct io_uring_cqe *cqe = wait_cqe(owner->ring);
@@ -532,11 +611,110 @@ static void test_late_send(mm_bio_uring_t *owner)
 		}
 		io_uring_cqe_seen(owner->ring, cqe);
 	}
+}
+
+static void test_timeout_after_raw_prefix(mm_bio_uring_t *owner)
+{
+	int peer;
+	mm_io_t *io = create_pair(&peer);
+	test(mm_io_attach_uring(io) == 0);
+	test(mm_io_write(io, "ABCDE", 5, NULL) == 5);
+	machine_msg_t *msg = machine_msg_create(1);
+	test(msg != NULL);
+	*(char *)machine_msg_data(msg) = 'F';
+	test(machine_coroutine_create(submit_gated_send, io) >= 0);
+	test(mm_io_write_msg_no_free(io, msg, 20) == -1 &&
+	     machine_errno() == ETIMEDOUT);
+	test(mm_io_write_msg_no_free(io, msg, 1000) == -1 &&
+	     machine_errno() == ECANCELED);
+
+	/* Only ABC was confirmed. Raw DE is still owed; F can now be retried. */
+	complete_gated_send(owner, peer);
+	test(mm_io_write_pending(io) == 2);
+	test(mm_io_write_msg(io, msg, 1000) == 0);
+	char buf[8];
+	test(read(peer, buf, sizeof(buf)) == 6 && !memcmp(buf, "ABCDEF", 6));
+	test(read(peer, buf, sizeof(buf)) == -1 && errno == EAGAIN);
+	test(mm_io_close(io) == 0);
+	mm_io_free(io);
+	test(close(peer) == 0);
+}
+
+static void test_late_send(mm_bio_uring_t *owner)
+{
+	int peer;
+	mm_io_t *io = create_pair(&peer);
+	int fd = io->fd;
+	test(mm_io_attach_uring(io) == 0);
+	machine_msg_t *msg = machine_msg_create(6);
+	test(msg != NULL);
+	memcpy(machine_msg_data(msg), "abcdef", 6);
+	test(machine_coroutine_create(submit_gated_send, io) >= 0);
+	test(mm_io_write_msg_no_free(io, msg, 20) == -1 &&
+	     machine_errno() == ETIMEDOUT);
+	memset(machine_msg_data(msg), 'z', 6);
+	machine_msg_free(msg);
+	test(owner->outstanding == 1 && io_uring_cq_ready(owner->ring) == 0);
+	test(mm_io_write(io, "abc", 3, NULL) == -1 &&
+	     machine_errno() == ECANCELED);
+	expect_busy_detach(io);
+	test(mm_io_close(io) == 0);
+	mm_io_free(io);
+	test(fcntl(fd, F_GETFD) != -1);
+
+	complete_gated_send(owner, peer);
 	test(owner->outstanding == 0);
+	expect_no_queued_bio(owner);
 	test(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
 	char data[6];
 	test(read(peer, data, sizeof(data)) == 3 &&
 	     memcmp(data, "abc", 3) == 0);
+	test(close(peer) == 0);
+}
+
+static int stop_before_prepare(mm_idle_t *idle)
+{
+	mm_scheduler_run(&mm_self->scheduler); /* let the writer park */
+	mm_bio_uring_t *owner = mm_uring_poll_owner(mm_self->loop.poll);
+	test(owner->outstanding == 0 && !mm_list_empty(&owner->deferred));
+	test(mm_io_write_pending(idle->arg) == 1);
+	machine_stop_current();
+	return 0; /* skip poll and proceed directly to normal worker shutdown */
+}
+
+struct stopped_writer {
+	mm_io_t *io;
+	machine_msg_t *msg;
+};
+
+static void write_before_stop(void *arg)
+{
+	struct stopped_writer *writer = arg;
+	test(mm_io_attach_uring(writer->io) == 0);
+	mm_loop_set_idle(&mm_self->loop, stop_before_prepare, writer->io);
+	machine_sleep(0); /* resume inside the final idle callback */
+	mm_io_write_msg_no_free(writer->io, writer->msg, UINT32_MAX);
+	test(0); /* shutdown must not resume this waiter */
+}
+
+static void test_shutdown_before_send(void)
+{
+	int peer;
+	struct stopped_writer writer = { create_pair(&peer),
+					 machine_msg_create(1) };
+	test(writer.msg != NULL);
+	*(char *)machine_msg_data(writer.msg) = 'x';
+	int64_t id = mm_machine_create_uring("deferred send", write_before_stop,
+					     &writer);
+	test(id >= 0 && machine_wait_nb(id) == 0);
+	char buf[2];
+	test(read(peer, buf, sizeof(buf)) == -1 && errno == EAGAIN);
+	test(mm_io_flush(writer.io) == 0);
+	test(mm_io_write(writer.io, "x", 1, NULL) == 1);
+	test(read(peer, buf, sizeof(buf)) == 1 && buf[0] == 'x');
+	machine_msg_free(writer.msg);
+	test(mm_io_close(writer.io) == 0);
+	mm_io_free(writer.io);
 	test(close(peer) == 0);
 }
 
@@ -550,7 +728,11 @@ static void test_detach(void *arg)
 	test_close_during_detach(owner);
 	test_replace_after_eof(owner);
 	test_detach_preserves_error(owner);
+	test_buffered_send(owner);
+	test_buffer_full_and_send_error(owner);
 	test_late_send(owner);
+	test_timeout_after_raw_prefix(owner);
+	test_shutdown_before_send();
 }
 
 static void test_socket_bio(void *arg)
@@ -601,9 +783,7 @@ static void invalidate_shutdown_cancel(void *arg)
 	 * before the loop submits it and handles its EINVAL completion. */
 	mm_bio_uring_prepare(owner);
 	test(io_uring_sq_ready(ring) == 1);
-	struct io_uring_sq *sq = &ring->sq;
-	struct io_uring_sqe *cancel =
-		&sq->sqes[(sq->sqe_tail - 1) & *sq->kring_mask];
+	struct io_uring_sqe *cancel = last_sqe(ring);
 	test(cancel->opcode == IORING_OP_ASYNC_CANCEL);
 	cancel->cancel_flags = UINT32_MAX;
 }

@@ -265,6 +265,20 @@ int mm_io_buf_disable(mm_io_t *io)
 int mm_io_flush(mm_io_t *io)
 {
 	mm_errno_set(0);
+#ifdef HAVE_IO_URING
+	if (mm_io_check_owner(io) == -1) {
+		return -1;
+	}
+	if (io->uring_write_error) {
+		mm_errno_set(io->uring_write_error);
+		return -1;
+	}
+	if (io->recv_machine && io->tls) {
+		/* Only a TLS operation performed by this flush can change its
+		 * wait direction. A previous SSL_read may have set WANT_READ. */
+		io->want = 0;
+	}
+#endif
 	int rc = mm_bio_flush(io->bio);
 	if (rc == -1 && mm_errno_get() == 0) {
 		/* the layer failed without setting an errno */
@@ -474,7 +488,7 @@ int mm_io_socket_set(mm_io_t *io, int fd)
 		return -1;
 	}
 	if (io->fd == -1) {
-		io->uring_write = MM_WRITE_IDLE;
+		io->uring_write_error = 0;
 	}
 #endif
 	io->fd = fd;
@@ -579,6 +593,23 @@ int mm_io_read_pending(mm_io_t *io)
 	return mm_bio_read_pending(io->bio);
 }
 
+#ifdef HAVE_IO_URING
+static int mm_io_wait_events(mm_io_t *io, int events)
+{
+	/* A TLS operation can block on the opposite socket direction. */
+	if (io->tls && events != (MM_R | MM_W)) {
+		int want = mm_bio_want(io->bio);
+		if (want == MM_IO_WANT_READ) {
+			return MM_R;
+		}
+		if (want == MM_IO_WANT_WRITE) {
+			return MM_W;
+		}
+	}
+	return events;
+}
+#endif
+
 static int mm_io_wait_for(mm_io_t *io, uint32_t timeout_ms, int events)
 {
 	if (mm_io_check_owner(io) == -1) {
@@ -589,16 +620,8 @@ static int mm_io_wait_for(mm_io_t *io, uint32_t timeout_ms, int events)
 	}
 #ifdef HAVE_IO_URING
 	if (io->recv_machine) {
-		/* A TLS operation can block on the opposite socket direction. */
-		if (io->tls && events != (MM_R | MM_W)) {
-			int want = mm_bio_want(io->bio);
-			if (want == MM_IO_WANT_READ) {
-				events = MM_R;
-			} else if (want == MM_IO_WANT_WRITE) {
-				events = MM_W;
-			}
-		}
-		return mm_bio_socket_uring_wait(io, timeout_ms, events);
+		return mm_bio_socket_uring_wait(io, timeout_ms,
+						mm_io_wait_events(io, events));
 	}
 #else
 	(void)events;
@@ -671,47 +694,74 @@ int mm_io_write_msg_no_free(mm_io_t *io, machine_msg_t *msg, uint32_t time_ms)
 
 	if (!io->attached) {
 		mm_errno_set(ENOTCONN);
-		goto error;
+		return -1;
 	}
+	if (mm_bio_check_write(io->bio, NULL) == -1) {
+		return -1;
+	}
+
+	size_t size = machine_msg_size(msg);
+	if (size == 0) {
+		return 0;
+	}
+	bool confirm = false;
 #ifdef HAVE_IO_URING
-	if (io->recv_machine && io->bio == &io->bio_slots[MM_BIO_SOCKET]) {
-		return mm_bio_socket_uring_write_msg(io, msg, time_ms);
+	uint64_t deadline = 0;
+	if (io->recv_machine) {
+		mm_bio_t *writer = mm_bio_first_write_layer(io);
+		if (!time_ms && writer == &io->bio_slots[MM_BIO_SOCKET]) {
+			mm_errno_set(ETIMEDOUT);
+			return -1;
+		}
+		/* An explicit write buffer can retain a message until the
+		 * caller flushes. A readahead-only layer is transparent. */
+		confirm = writer != &io->bio_slots[MM_BIO_BUF];
+		if (time_ms != UINT32_MAX) {
+			deadline = machine_time_ms() + time_ms;
+		}
 	}
 #endif
-
-	int total = 0;
+	size_t accepted = 0;
 	char *src = machine_msg_data(msg);
-	int size = machine_msg_size(msg);
-	while (total != size) {
-		/* when using compression, some data may be processed
-		 * despite the non-positive return code */
-		size_t processed = 0;
-		int rc = mm_io_write(io, src + total, size - total, &processed);
-		total += processed;
-
-		if (rc > 0) {
-			total += rc;
-			continue;
-		}
-
-		/* error or eof */
-		if (rc == -1) {
-			int errno_ = machine_errno();
-			if (machine_errno_retryable(errno_)) {
-				rc = mm_io_wait_for(io, time_ms, MM_W);
-				if (rc == -1) {
-					goto error;
-				}
+	for (;;) {
+		if (accepted < size) {
+			size_t processed = 0;
+			ssize_t rc = mm_io_write(io, src + accepted,
+						 size - accepted, &processed);
+			accepted += processed;
+			if (rc > 0) {
+				accepted += rc;
 				continue;
 			}
+			if (rc == 0 ||
+			    !machine_errno_retryable(machine_errno())) {
+				return -1;
+			}
+		} else if (!confirm || mm_io_flush(io) == 0) {
+			return 0;
+		} else if (!machine_errno_retryable(machine_errno())) {
+			return -1;
 		}
 
-		goto error;
+#ifdef HAVE_IO_URING
+		if (io->recv_machine) {
+			uint32_t left = time_ms;
+			if (time_ms != UINT32_MAX) {
+				uint64_t now = machine_time_ms();
+				left = now < deadline ? deadline - now : 0;
+			}
+			if (mm_bio_socket_uring_wait_writer(
+				    io, left, mm_io_wait_events(io, MM_W),
+				    accepted) < 0) {
+				return -1;
+			}
+			continue;
+		}
+#endif
+		if (mm_io_wait_for(io, time_ms, MM_W) < 0) {
+			return -1;
+		}
 	}
-
-	return 0;
-error:
-	return -1;
 }
 
 int mm_io_write_msg(mm_io_t *io, machine_msg_t *msg, uint32_t time_ms)

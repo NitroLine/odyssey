@@ -6,6 +6,7 @@
  * cooperative multitasking engine.
  */
 
+#include <limits.h>
 #include <stddef.h>
 #include <sys/uio.h>
 
@@ -17,8 +18,8 @@ struct mm_bio_methods {
 	const char *name;
 	ssize_t (*read)(mm_bio_t *, void *, size_t);
 	/*
-	 * write/writev return the number of bytes written. On a
-	 * partial-progress error (rc <= 0) a layer may report the input
+	 * write/writev return the number of input bytes accepted by this
+	 * layer. On a partial-progress error (rc <= 0) it may report the input
 	 * bytes it already consumed via *processed; those bytes must
 	 * not be resent on retry. errno is meaningful only when the
 	 * call returns -1.
@@ -74,7 +75,9 @@ int mm_bio_socket_uring_attach(mm_io_t *, mm_bio_uring_t *);
 int mm_bio_socket_uring_detach(mm_io_t *);
 void mm_bio_socket_uring_close(mm_bio_t *);
 int mm_bio_socket_uring_wait(mm_io_t *, uint32_t, int events);
-int mm_bio_socket_uring_write_msg(mm_io_t *, machine_msg_t *, uint32_t);
+int mm_bio_socket_uring_wait_writer(mm_io_t *, uint32_t, int events,
+				    size_t accepted);
+mm_bio_t *mm_bio_first_write_layer(const mm_io_t *);
 void mm_bio_socket_uring_complete(const struct io_uring_cqe *);
 #endif
 
@@ -100,12 +103,13 @@ static inline int mm_bio_check_write(mm_bio_t *bio, size_t *processed)
 #ifdef HAVE_IO_URING
 	/* Applies to the same connection even after replacing its socket BIO. */
 	if (mm_io_check_owner(bio->io) == 0) {
-		if (mm_likely(bio->io->uring_write == MM_WRITE_IDLE)) {
+		if (mm_likely(!bio->io->uring_write_error &&
+			      !bio->io->uring_writer_waiting)) {
 			return 0;
 		}
-		mm_errno_set(bio->io->uring_write == MM_WRITE_MESSAGE ?
-				     EBUSY :
-				     ECANCELED);
+		mm_errno_set(bio->io->uring_write_error ?
+				     bio->io->uring_write_error :
+				     EBUSY);
 	}
 	if (processed) {
 		*processed = 0;
@@ -146,6 +150,18 @@ static inline int mm_bio_write_pending(mm_bio_t *bio)
 	return bio->methods->write_pending(bio);
 }
 
+static inline int mm_bio_total_write_pending(mm_bio_t *bio, size_t buffered)
+{
+	int lower = mm_bio_write_pending(bio->next);
+	if (lower < 0) {
+		return lower;
+	}
+	if (buffered > (size_t)(INT_MAX - lower)) {
+		return INT_MAX;
+	}
+	return lower + (int)buffered;
+}
+
 static inline int mm_bio_shutdown(mm_bio_t *bio, uint32_t timeout)
 {
 	return bio->methods->shutdown(bio, timeout);
@@ -153,10 +169,10 @@ static inline int mm_bio_shutdown(mm_bio_t *bio, uint32_t timeout)
 
 static inline int mm_bio_flush(mm_bio_t *bio)
 {
-	if (bio->methods->flush == NULL) {
-		return 0;
+	while (bio && bio->methods->flush == NULL) {
+		bio = bio->next;
 	}
-	return bio->methods->flush(bio);
+	return bio ? bio->methods->flush(bio) : 0;
 }
 
 static inline int mm_bio_want(mm_bio_t *bio)

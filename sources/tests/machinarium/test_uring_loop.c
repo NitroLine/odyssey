@@ -348,47 +348,67 @@ static void drain_socket(void *arg)
 	}
 }
 
-static void abandon_raw_write(void *arg)
+static void flush_write(mm_io_t *io)
+{
+	mm_io_set_deadline(io, 2000);
+	while (mm_io_flush(io) == -1) {
+		test(machine_errno() == EAGAIN);
+		test(mm_io_wait_deadline(io) == MM_COND_WAIT_OK);
+	}
+}
+
+static machine_msg_t *patterned_message(void)
+{
+	machine_msg_t *msg = machine_msg_create(128 * 1024);
+	test(msg != NULL);
+	unsigned char *data = machine_msg_data(msg);
+	for (int i = 0; i < machine_msg_size(msg); i++) {
+		data[i] = i % 251;
+	}
+	return msg;
+}
+
+static void buffered_raw_writev(void *arg)
 {
 	int *fd = arg;
 	mm_io_t *io = attach_reader(fd[0]);
-	struct drain_socket d = { fd[1], fill_socket(fd[0]) };
-	struct iovec iov[] = { { "a", 1 }, { "bc", 2 } };
+	struct drain_socket drain = { fd[1], fill_socket(fd[0]) };
+	machine_msg_t *input = patterned_message();
+	unsigned char *data = machine_msg_data(input);
+	size_t size = machine_msg_size(input);
+	struct iovec iov[] = { { data, 1 }, { data + 1, size - 1 } };
 	size_t processed = 0;
-	mm_io_set_deadline(io, 0);
-	test(mm_io_writev(io, iov, 2, &processed) == -1 &&
+	ssize_t n = mm_io_writev(io, iov, 2, &processed);
+	test(n > 1 && (size_t)n < size && processed == 0);
+	memset(data, 'z', n);
+	machine_msg_free(input);
+	test(mm_io_write_pending(io) == n);
+	test(mm_io_write(io, "d", 1, &processed) == -1 &&
 	     machine_errno() == EAGAIN && processed == 0);
+	test(mm_io_flush(io) == -1 && machine_errno() == EAGAIN);
+	mm_io_set_deadline(io, 0);
 	test(mm_io_wait_deadline(io) == -1 && machine_errno() == ETIMEDOUT);
 
-	/* Let the loop submit while the socket is still full. The caller
-	 * has abandoned "abc" and will never retry that operation. */
+	/* The caller can discard its iovec as soon as the BIO accepts a prefix. */
 	machine_sleep(0);
-	drain_socket(&d);
-	mm_bio_uring_t *owner = mm_uring_poll_owner(mm_self->loop.poll);
-	uint64_t deadline = machine_time_ms() + 2000;
-	while (owner->outstanding || !mm_list_empty(&owner->deferred)) {
-		test(machine_time_ms() < deadline);
-		machine_sleep(0);
+	drain_socket(&drain);
+	mm_io_t *peer = attach_reader(dup(fd[1]));
+	machine_msg_t *msg = mm_io_read_msg(peer, n, 2000);
+	test(msg != NULL);
+	const unsigned char *received = machine_msg_data(msg);
+	for (ssize_t i = 0; i < n; i++) {
+		test(received[i] == i % 251);
 	}
-	char buf[6];
-	test(read(fd[1], buf, sizeof(buf)) == -1 && errno == EAGAIN);
-	/* These are two new messages with identical bytes. */
-	test(mm_io_writev(io, iov, 2, &processed) == 3 && processed == 0);
-	test(mm_io_write(io, "abc", 3, NULL) == 3);
-	test(read(fd[1], buf, sizeof(buf)) == sizeof(buf));
-	test(memcmp(buf, "abcabc", sizeof(buf)) == 0);
-
-	/* A short write ends inside the second iovec. Only the caller
-	 * can send its suffix on a later attempt. */
-	static char payload[64 * 1024];
-	struct iovec large[] = { { "h", 1 }, { payload, sizeof(payload) } };
-	ssize_t n = mm_io_writev(io, large, 2, &processed);
-	test(n > 1 && (size_t)n < 1 + sizeof(payload) && processed == 0);
-	test(read(fd[1], buf, 1) == 1 && buf[0] == 'h');
-	d.padding = (size_t)n - 1;
-	drain_socket(&d);
-	test(owner->outstanding == 0 && mm_list_empty(&owner->deferred));
-	test(read(fd[1], buf, 1) == -1 && errno == EAGAIN);
+	machine_msg_free(msg);
+	test(mm_io_read_pending(peer) == 0);
+	flush_write(io);
+	test(mm_io_write(io, "d", 1, NULL) == 1);
+	flush_write(io);
+	char buf[2];
+	test(read(fd[1], buf, sizeof(buf)) == 1 && buf[0] == 'd');
+	test(mm_io_write_pending(io) == 0);
+	test(mm_io_close(peer) == 0);
+	mm_io_free(peer);
 	test(mm_io_close(io) == 0);
 	mm_io_free(io);
 }
@@ -432,30 +452,27 @@ static void explicit_message_send(void *arg)
 	test(sq->sqe_tail == tail + 1);
 	test(sq->sqes[tail & *sq->kring_mask].opcode == IORING_OP_SEND);
 
-	/* An upper BIO can still buffer 'x' with a zero timeout. */
+	/* Buffered message acceptance is independent of an earlier raw SEND. */
+	test(mm_io_write(io, "a", 1, NULL) == 1);
 	test(mm_io_buf_enable(io, 128, 128) == 0);
 	tail = sq->sqe_tail;
 	test(write_byte(io, 0) == 0);
+	test(mm_io_write_pending(io) == 2);
 	test(sq->sqe_tail == tail);
 	test(read(fd[1], &byte, 1) == -1 && errno == EAGAIN);
-	test(mm_io_flush(io) == 0);
+	flush_write(io);
+	test(sq->sqe_tail == tail + 1);
+	test(sq->sqes[tail & *sq->kring_mask].opcode == IORING_OP_SEND);
+	test(read(fd[1], &byte, 1) == 1 && byte == 'a');
 	test(read(fd[1], &byte, 1) == 1 && byte == 'x');
 	test(mm_io_buf_disable(io) == 0);
+	test(mm_io_buf_enable(io, 0, 128) == 0);
+	test(write_byte(io, 0) == -1 && machine_errno() == ETIMEDOUT);
+	test(mm_io_write_pending(io) == 0 && mm_list_empty(&owner->deferred));
 	test(shutdown(fd[1], SHUT_RD) == 0);
 	test(write_byte(io, 2000) == -1 && machine_errno() == EPIPE);
 	test(mm_io_close(io) == 0);
 	mm_io_free(io);
-}
-
-static machine_msg_t *patterned_message(void)
-{
-	machine_msg_t *msg = machine_msg_create(128 * 1024);
-	test(msg != NULL);
-	unsigned char *data = machine_msg_data(msg);
-	for (int i = 0; i < machine_msg_size(msg); i++) {
-		data[i] = i % 251;
-	}
-	return msg;
 }
 
 struct send_stream {
@@ -586,6 +603,7 @@ static void timeout_after_send_progress(void *arg)
 					     partial_send_and_stop, &state);
 	test(id >= 0 && machine_wait_nb(id) == 0);
 	/* Shutdown restored the native BIO on this same fd. */
+	test(mm_io_flush(state.io) == -1 && machine_errno() == ECANCELED);
 	test(mm_io_write(state.io, "x", 1, NULL) == -1 &&
 	     machine_errno() == ECANCELED);
 	test(mm_io_close(state.io) == 0);
@@ -614,12 +632,10 @@ static void write_after_drain(void *arg)
 	struct socket_traffic *t = arg;
 	while (t->completed < TRAFFIC_ROUNDS) {
 		struct drain_socket d = { t->peer, fill_socket(t->io->fd) };
-		test(mm_io_write(t->io, "x", 1, NULL) == -1 &&
-		     machine_errno() == EAGAIN);
+		test(mm_io_write(t->io, "x", 1, NULL) == 1);
 		/* The peer runs once the writer has parked. It sends nothing. */
 		test(machine_coroutine_create(drain_socket, &d) >= 0);
-		test(mm_io_wait(t->io, 2000) == MM_COND_WAIT_OK);
-		test(mm_io_write(t->io, "x", 1, NULL) == 1);
+		flush_write(t->io);
 		char byte;
 		test(read(t->peer, &byte, 1) == 1 && byte == 'x');
 		traffic_advanced(t);
@@ -696,31 +712,20 @@ static void detach_blocked_raw_writer(void *arg)
 	int *fd = arg;
 	mm_io_t *io = attach_reader(fd[0]);
 	struct drain_socket d = { fd[1], fill_socket(fd[0]) };
-	test(mm_io_write(io, "x", 1, NULL) == -1 && machine_errno() == EAGAIN);
+	test(mm_io_write(io, "x", 1, NULL) == 1);
 	char byte;
 	test(mm_io_read(io, &byte, 1) == -1 && machine_errno() == EAGAIN);
 	test(machine_coroutine_create(notify_duplex_writer, &fd[1]) >= 0);
-	/* A general wait can receive the incoming byte with POLLOUT still pending. */
+	/* Input must wake a general wait while the outgoing byte is blocked. */
 	test(mm_io_wait(io, 2000) == MM_COND_WAIT_OK);
 	test(mm_io_read(io, &byte, 1) == 1 && byte == 'r');
 
-	mm_bio_uring_t *owner = mm_uring_poll_owner(mm_self->loop.poll);
-	test(owner->outstanding == 1 && mm_list_empty(&owner->deferred));
 	test(mm_io_detach(io) == -1 && machine_errno() == EBUSY);
-	/* A new writer can park before the poll cancellation completes. */
-	test(mm_io_write(io, "x", 1, NULL) == -1 && machine_errno() == EAGAIN);
-	test(mm_io_wait(io, 2000) == MM_COND_WAIT_OK);
-	uint64_t deadline = machine_time_ms() + 2000;
-	do {
-		machine_sleep(0);
-		if (mm_io_detach(io) == 0) {
-			break;
-		}
-		test(machine_errno() == EBUSY && machine_time_ms() < deadline);
-	} while (1);
-	test(owner->outstanding == 0 && mm_list_empty(&owner->deferred));
-	/* Detach did not require the peer to drain the send buffer. */
+	test(mm_io_write_pending(io) == 1);
 	drain_socket(&d);
+	flush_write(io);
+	test(read(fd[1], &byte, 1) == 1 && byte == 'x');
+	test(mm_io_detach(io) == 0);
 	test(mm_io_write(io, "y", 1, NULL) == 1);
 	test(read(fd[1], &byte, 1) == 1 && byte == 'y');
 	test(mm_io_close(io) == 0);
@@ -747,7 +752,7 @@ void machinarium_test_uring_loop(void)
 	run_machine(send_under_backpressure);
 	run_machine(timeout_before_send_progress);
 	run_machine(timeout_after_send_progress);
-	run_machine(abandon_raw_write);
+	run_machine(buffered_raw_writev);
 	run_machine(directional_timeouts);
 	run_machine(close_with_parked_waiters);
 	run_machine(detach_blocked_raw_writer);

@@ -347,10 +347,9 @@ static int mm_bio_buf_read_pending(mm_bio_t *bio)
 
 static int mm_bio_buf_write_pending(mm_bio_t *bio)
 {
-	/* number of buffered bytes, 0 when the buffer is empty */
 	mm_bio_buf_state_t *bs = bio->state;
 	mm_bio_buf_area_t *wb = &bs->w;
-	return (int)(wb->tail - wb->head);
+	return mm_bio_total_write_pending(bio, wb->tail - wb->head);
 }
 
 /*
@@ -544,6 +543,20 @@ int mm_io_buf_below_pending(mm_io_t *io)
 	}
 	return mm_bio_read_pending(slot->next);
 }
+
+#ifdef HAVE_IO_URING
+/* A readahead-only BUF forwards all writes unchanged. */
+mm_bio_t *mm_bio_first_write_layer(const mm_io_t *io)
+{
+	if (io->bio == &io->bio_slots[MM_BIO_BUF]) {
+		const mm_bio_buf_state_t *buf = io->bio->state;
+		if (buf->w.cap == 0) {
+			return io->bio->next;
+		}
+	}
+	return io->bio;
+}
+#endif
 
 int mm_bio_buf_attach(mm_io_t *io, size_t write_size, size_t read_size)
 {

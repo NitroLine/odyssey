@@ -22,12 +22,15 @@ typedef struct {
 	enum { OP_IDLE, OP_DEFERRED, OP_IN_FLIGHT } state;
 } mm_bio_request_t;
 
+enum { MM_BIO_SEND_CAPACITY = 16 * 1024 };
+
 typedef struct {
 	mm_bio_request_t req;
 	char *buf; /* staged bytes remain valid through the SEND CQE */
-	size_t len;
-	size_t sent; /* confirmed prefix of the current message */
-	int result;
+	size_t len; /* unconfirmed bytes, including the active SEND */
+	size_t submitted; /* immutable prefix from prepare through CQE */
+	size_t writer_accepted; /* input consumed by the parked message writer */
+	bool retry_if_unsent; /* a timed-out message had no earlier progress */
 } mm_bio_send_t;
 
 struct mm_uring_socket {
@@ -39,7 +42,7 @@ struct mm_uring_socket {
 	mm_bio_request_t poll_req;
 	mm_bio_request_t poll_cancel_req;
 	bool poll_cancelling;
-	int poll_result; /* one-shot readiness or negative errno, until retry */
+	bool write_ready; /* SEND made progress since the last blocked write/flush */
 	mm_list_t waiters;
 	mm_io_t *io;
 	int closing_fd; /* owned only after mm_io_close with pending operations */
@@ -78,7 +81,7 @@ void mm_bio_uring_prepare(mm_bio_uring_t *owner)
 			io_uring_prep_cancel(sqe, &socket->read_req.op, 0);
 			break;
 		case MM_URING_SEND:
-			/* Backpressure is handled by the existing one-shot POLLOUT. */
+			socket->send.submitted = socket->send.len;
 			io_uring_prep_send(sqe, socket->io->fd,
 					   socket->send.buf, socket->send.len,
 					   MSG_NOSIGNAL | MSG_DONTWAIT);
@@ -148,8 +151,7 @@ typedef struct {
 	bool closed;
 } mm_bio_waiter_t;
 
-/* SEND completion is private to the coroutine writing the message. */
-enum { MM_BIO_SENT = MM_CLOSE << 1, MM_BIO_WAIT_CLOSED = -2 };
+enum { MM_BIO_WAIT_CLOSED = -2 };
 
 static int mm_bio_socket_wait(mm_uring_socket_t *socket, uint32_t timeout,
 			      int events)
@@ -158,7 +160,7 @@ static int mm_bio_socket_wait(mm_uring_socket_t *socket, uint32_t timeout,
 		mm_errno_set(ECANCELED);
 		return MM_COND_WAIT_FAIL;
 	}
-	if (!(events & MM_W) || !socket->poll_result) {
+	if (!(events & MM_W) || !socket->write_ready) {
 		mm_bio_waiter_t waiter = { .events = events };
 		mm_list_append(&socket->waiters, &waiter.link);
 		mm_call(&waiter.call, MM_CALL_COND, timeout);
@@ -174,12 +176,7 @@ static int mm_bio_socket_wait(mm_uring_socket_t *socket, uint32_t timeout,
 		}
 	}
 	if (events & MM_W) {
-		int result = socket->poll_result;
-		socket->poll_result = 0;
-		if (result < 0) {
-			mm_errno_set(-result);
-			return MM_COND_WAIT_FAIL;
-		}
+		socket->write_ready = false;
 	}
 	mm_errno_set(0);
 	return MM_COND_WAIT_OK;
@@ -340,17 +337,73 @@ static void mm_bio_recv_finish(mm_uring_socket_t *recv)
 	mm_bio_recv_wakeup(recv);
 }
 
+/* The poll only retries a SEND that returned EAGAIN. Space becomes
+ * available to writers when that SEND actually consumes buffered bytes. */
+static void mm_bio_send_queue(mm_uring_socket_t *socket)
+{
+	if (socket->send.len && socket->send.req.state == OP_IDLE &&
+	    !mm_bio_write_poll_busy(socket)) {
+		mm_bio_request_queue(&socket->send.req);
+	}
+}
+
+static void mm_bio_send_fail(mm_uring_socket_t *socket, int error)
+{
+	socket->io->uring_write_error = error;
+	socket->send.len = 0;
+	socket->io->connected = 0;
+	socket->write_ready = true;
+	mm_bio_socket_wakeup(socket, MM_W);
+}
+
+static void mm_bio_send_complete(mm_uring_socket_t *socket, int result)
+{
+	mm_bio_send_t *send = &socket->send;
+	assert(result <= (int)send->submitted);
+	send->submitted = 0;
+	if (!socket->io) {
+		return;
+	}
+	/* A timed-out message can leave a prepared prefix in the kernel.
+	 * len then describes only the earlier raw bytes we still owe. */
+	if (send->retry_if_unsent) {
+		if (result <= (int)send->len) {
+			socket->io->uring_write_error = 0;
+		}
+		send->retry_if_unsent = false;
+	}
+	if (result > 0) {
+		size_t consumed =
+			(size_t)result < send->len ? (size_t)result : send->len;
+		send->len -= consumed;
+		if (send->len) {
+			memmove(send->buf, send->buf + consumed, send->len);
+		}
+		mm_bio_send_queue(socket);
+		socket->write_ready = true;
+		mm_bio_socket_wakeup(socket, MM_W);
+	} else if (result == -EAGAIN) {
+		if (send->len) {
+			mm_bio_request_queue(&socket->poll_req);
+		}
+	} else if (result == -EINTR) {
+		mm_bio_send_queue(socket);
+	} else {
+		mm_bio_send_fail(socket, result ? -result : EPIPE);
+	}
+}
+
 static void mm_bio_write_poll_complete(mm_uring_socket_t *socket, int result)
 {
 	mm_bio_request_unqueue(&socket->poll_cancel_req);
 	if (socket->poll_cancelling || !socket->io) {
 		return;
 	}
-	/* A readiness notification may arrive before the writer starts waiting. */
-	socket->poll_result = result < 0 && !machine_errno_retryable(-result) ?
-				      result :
-				      POLLOUT;
-	mm_bio_socket_wakeup(socket, MM_W);
+	if (result < 0 && !machine_errno_retryable(-result)) {
+		mm_bio_send_fail(socket, -result);
+	} else {
+		mm_bio_send_queue(socket);
+	}
 }
 
 void mm_bio_socket_uring_complete(const struct io_uring_cqe *cqe)
@@ -371,21 +424,7 @@ void mm_bio_socket_uring_complete(const struct io_uring_cqe *cqe)
 		mm_bio_recv_finish(socket);
 		break;
 	case MM_URING_SEND:
-		if (socket->io && socket->io->uring_write == MM_WRITE_MESSAGE) {
-			socket->send.result = cqe->res;
-			if (cqe->res > 0) {
-				socket->send.sent += cqe->res;
-			}
-			mm_bio_socket_wakeup(socket, MM_BIO_SENT);
-		} else {
-			/* An abandoned first SEND that confirmed zero progress can
-			 * no longer duplicate bytes on a subsequent write. */
-			if (socket->io && !socket->send.sent && cqe->res <= 0) {
-				socket->io->uring_write = MM_WRITE_IDLE;
-			}
-			mm_free(socket->send.buf);
-			socket->send.buf = NULL;
-		}
+		mm_bio_send_complete(socket, cqe->res);
 		break;
 	case MM_URING_WRITE_POLL:
 		mm_bio_write_poll_complete(socket, cqe->res);
@@ -402,31 +441,11 @@ void mm_bio_socket_uring_complete(const struct io_uring_cqe *cqe)
 	if (socket->poll_cancelling && !mm_bio_write_poll_busy(socket)) {
 		socket->poll_cancelling = false;
 		if (socket->io) {
-			/* A writer may have hit EAGAIN after detach returned EBUSY.
-			 * Both CQEs are in; its next attempt can arm a fresh poll. */
-			socket->poll_result = POLLOUT;
-			mm_bio_socket_wakeup(socket, MM_W);
+			mm_bio_send_queue(socket);
 		}
 	}
 	if (!socket->io && !mm_bio_socket_busy(socket)) {
 		mm_bio_uring_socket_destroy(socket);
-	}
-}
-
-static void mm_bio_send_finish(mm_uring_socket_t *socket, bool success)
-{
-	mm_bio_send_t *send = &socket->send;
-	mm_bio_request_unqueue(&send->req);
-	/* A deferred first chunk can be dropped without any wire progress.
-	 * Once the writer has lost its position, replay on this fd is unsafe. */
-	if (!success && (send->sent || send->req.state == OP_IN_FLIGHT)) {
-		socket->io->uring_write = MM_WRITE_INCOMPLETE;
-	} else {
-		socket->io->uring_write = MM_WRITE_IDLE;
-	}
-	if (send->req.state == OP_IDLE) {
-		mm_free(send->buf);
-		send->buf = NULL;
 	}
 }
 
@@ -442,13 +461,47 @@ static void mm_bio_uring_socket_unbind(mm_bio_t *bio)
 	mm_bio_init(bio, &mm_bio_socket_methods, bio->io, NULL);
 }
 
+/* A whole-message caller cannot report a partial count. On timeout remove
+ * only its own suffix. Earlier raw writes retain their delivery contract. */
+static void mm_bio_message_abandon(mm_uring_socket_t *socket)
+{
+	mm_bio_send_t *send = &socket->send;
+	size_t accepted = send->writer_accepted;
+	if (mm_bio_first_write_layer(socket->io) !=
+	    &socket->io->bio_slots[MM_BIO_SOCKET]) {
+		/* Input consumed by an encoder cannot be rolled back by trimming
+		 * a corresponding number of bytes from its encoded output. */
+		if (accepted || socket->io->tls) {
+			socket->io->uring_write_error = ECANCELED;
+		}
+		return;
+	}
+	bool sent_prefix = accepted > send->len;
+	send->len = sent_prefix ? 0 : send->len - accepted;
+	if (sent_prefix || send->submitted > send->len) {
+		socket->io->uring_write_error = ECANCELED;
+		send->retry_if_unsent = !sent_prefix;
+	}
+	if (!send->len) {
+		mm_bio_request_unqueue(&send->req);
+		mm_bio_write_poll_cancel(socket);
+	}
+}
+
 static void mm_bio_uring_socket_release(mm_bio_t *bio, bool closing)
 {
 	mm_uring_socket_t *socket = bio->state;
 	mm_bio_socket_wakeup(socket, MM_CLOSE);
-	if (socket->io->uring_write == MM_WRITE_MESSAGE) {
-		mm_bio_send_finish(socket, false);
+	if (socket->io->uring_writer_waiting &&
+	    !socket->io->uring_write_error) {
+		mm_bio_message_abandon(socket);
 	}
+	mm_bio_request_unqueue(&socket->send.req);
+	if ((socket->send.len || socket->send.submitted) &&
+	    !socket->io->uring_write_error) {
+		socket->io->uring_write_error = ECANCELED;
+	}
+	socket->io->uring_writer_waiting = false;
 	mm_bio_recv_cancel(socket);
 	mm_bio_write_poll_cancel(socket);
 	mm_bio_uring_socket_unbind(bio);
@@ -471,7 +524,8 @@ int mm_bio_socket_uring_detach(mm_io_t *io)
 {
 	mm_bio_t *bio = &io->bio_slots[MM_BIO_SOCKET];
 	mm_uring_socket_t *socket = bio->state;
-	if (!mm_list_empty(&socket->waiters) || mm_io_read_pending(io) > 0) {
+	if (!mm_list_empty(&socket->waiters) || mm_io_read_pending(io) > 0 ||
+	    mm_io_write_pending(io) > 0) {
 		mm_errno_set(EBUSY);
 		return -1;
 	}
@@ -494,120 +548,112 @@ int mm_bio_socket_uring_detach(mm_io_t *io)
 	return 0;
 }
 
-int mm_bio_socket_uring_write_msg(mm_io_t *io, machine_msg_t *msg,
-				  uint32_t timeout)
+int mm_bio_socket_uring_wait_writer(mm_io_t *io, uint32_t timeout, int events,
+				    size_t accepted)
 {
-	if (mm_bio_check_write(io->bio, NULL) == -1) {
-		return -1;
-	}
-	size_t size = machine_msg_size(msg);
-	if (size == 0) {
-		return 0;
-	}
-	if (timeout == 0) {
+	mm_uring_socket_t *socket = io->bio_slots[MM_BIO_SOCKET].state;
+	socket->send.writer_accepted = accepted;
+	io->uring_writer_waiting = true;
+	int rc;
+	if (!timeout) {
 		mm_errno_set(ETIMEDOUT);
-		return -1;
-	}
-	const char *data = machine_msg_data(msg);
-	mm_uring_socket_t *socket = io->bio->state;
-	mm_bio_send_t *send = &socket->send;
-	const size_t cap = size < 16 * 1024 ? size : 16 * 1024;
-	send->buf = mm_malloc(cap);
-	if (!send->buf) {
-		mm_errno_set(ENOMEM);
-		return -1;
-	}
-	io->uring_write = MM_WRITE_MESSAGE;
-	send->sent = 0;
-	uint64_t start = machine_time_ms();
-	int events = MM_BIO_SENT;
-	while (send->sent < size) {
-		uint32_t left = timeout;
-		if (timeout != UINT32_MAX) {
-			uint64_t elapsed = machine_time_ms() - start;
-			if (elapsed >= timeout) {
-				mm_errno_set(ETIMEDOUT);
-				break;
-			}
-			left -= elapsed;
-		}
-		if (events == MM_BIO_SENT) {
-			size_t remaining = size - send->sent;
-			send->len = remaining < cap ? remaining : cap;
-			memcpy(send->buf, data + send->sent, send->len);
-			mm_bio_request_queue(&send->req);
-		} else if (!mm_bio_write_poll_busy(socket)) {
-			socket->poll_result = 0;
-			mm_bio_request_queue(&socket->poll_req);
-		}
-		int rc = mm_bio_socket_wait(socket, left, events);
+		rc = -1;
+	} else {
+		rc = mm_bio_socket_wait(socket, timeout, events);
 		if (rc == MM_BIO_WAIT_CLOSED) {
-			return -1; /* close released the writer and may have freed io */
-		}
-		if (rc < 0 || send->sent == size) {
-			break;
-		}
-		if (events == MM_W) {
-			events = MM_BIO_SENT;
-		} else if (send->result == -EAGAIN) {
-			events = MM_W;
-		} else if (send->result <= 0 && send->result != -EINTR) {
-			mm_errno_set(send->result ? -send->result : EPIPE);
-			io->connected = 0;
-			break;
+			return -1; /* close released the waiter and may have freed io */
 		}
 	}
-	bool success = send->sent == size;
-	mm_bio_send_finish(socket, success);
-	if (success) {
-		mm_errno_set(0);
-	}
-	return success ? 0 : -1;
-}
-
-static int mm_bio_write_check(mm_bio_t *bio, size_t *processed)
-{
-	if (processed) {
-		*processed = 0;
-	}
-	return mm_io_check_owner(bio->io);
-}
-
-static ssize_t mm_bio_write_result(mm_bio_t *bio, ssize_t rc)
-{
-	mm_uring_socket_t *socket = bio->state;
-	socket->poll_result = 0;
-	if (rc == -1 && machine_errno_retryable(mm_errno_get()) &&
-	    !mm_bio_write_poll_busy(socket)) {
-		mm_bio_request_queue(&socket->poll_req);
+	io->uring_writer_waiting = false;
+	if (rc < 0 && !io->uring_write_error) {
+		mm_bio_message_abandon(socket);
 	}
 	return rc;
-}
-
-static ssize_t mm_bio_uring_socket_write(mm_bio_t *bio, const void *buf,
-					 size_t size, size_t *processed)
-{
-	if (mm_bio_write_check(bio, processed) == -1) {
-		return -1;
-	}
-	return mm_bio_write_result(
-		bio, mm_bio_socket_methods.write(bio, buf, size, processed));
 }
 
 static ssize_t mm_bio_uring_socket_writev(mm_bio_t *bio,
 					  const struct iovec *iov, int count,
 					  size_t *processed)
 {
-	if (mm_bio_write_check(bio, processed) == -1) {
+	if (processed) {
+		*processed = 0;
+	}
+	if (mm_bio_check_write(bio, processed) == -1) {
 		return -1;
 	}
-	return mm_bio_write_result(
-		bio, mm_bio_socket_methods.writev(bio, iov, count, processed));
+	if (count < 0) {
+		mm_errno_set(EINVAL);
+		return -1;
+	}
+	mm_errno_set(0);
+	mm_uring_socket_t *socket = bio->state;
+	mm_bio_send_t *send = &socket->send;
+	size_t accepted = 0;
+	for (int i = 0; i < count; i++) {
+		size_t n = iov[i].iov_len;
+		if (!n) {
+			continue;
+		}
+		size_t space = MM_BIO_SEND_CAPACITY - send->len;
+		if (!space) {
+			if (!accepted) {
+				socket->write_ready = false;
+				mm_errno_set(EAGAIN);
+				return -1;
+			}
+			break;
+		}
+		if (!send->buf) {
+			send->buf = mm_malloc(MM_BIO_SEND_CAPACITY);
+			if (!send->buf) {
+				mm_errno_set(ENOMEM);
+				return -1;
+			}
+		}
+		if (n > space) {
+			n = space;
+		}
+		memcpy(send->buf + send->len, iov[i].iov_base, n);
+		send->len += n;
+		accepted += n;
+	}
+	mm_bio_send_queue(socket);
+	return accepted;
+}
+
+static ssize_t mm_bio_uring_socket_write(mm_bio_t *bio, const void *buf,
+					 size_t size, size_t *processed)
+{
+	struct iovec iov = { .iov_base = (void *)buf, .iov_len = size };
+	return mm_bio_uring_socket_writev(bio, &iov, 1, processed);
 }
 
 static int mm_bio_uring_socket_write_pending(mm_bio_t *bio)
 {
-	return mm_bio_socket_methods.write_pending(bio);
+	if (mm_io_check_owner(bio->io) == -1) {
+		return -1;
+	}
+	mm_bio_send_t *send = &((mm_uring_socket_t *)bio->state)->send;
+	return send->len > send->submitted ? send->len : send->submitted;
+}
+
+static int mm_bio_uring_socket_flush(mm_bio_t *bio)
+{
+	int pending = mm_bio_uring_socket_write_pending(bio);
+	if (pending < 0) {
+		return -1;
+	}
+	if (bio->io->uring_write_error) {
+		mm_errno_set(bio->io->uring_write_error);
+		return -1;
+	}
+	if (pending) {
+		mm_uring_socket_t *socket = bio->state;
+		socket->write_ready = false;
+		mm_errno_set(EAGAIN);
+		return -1;
+	}
+	return 0;
 }
 
 static int mm_bio_uring_socket_shutdown(mm_bio_t *bio, uint32_t timeout)
@@ -632,6 +678,7 @@ static const mm_bio_methods_t mm_bio_uring_socket_methods = {
 	.writev = mm_bio_uring_socket_writev,
 	.read_pending = mm_bio_recv_pending,
 	.write_pending = mm_bio_uring_socket_write_pending,
+	.flush = mm_bio_uring_socket_flush,
 	.shutdown = mm_bio_uring_socket_shutdown,
 	.want = mm_bio_uring_socket_want,
 	.error = mm_bio_uring_socket_error,

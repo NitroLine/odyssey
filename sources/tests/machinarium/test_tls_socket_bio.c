@@ -4,6 +4,12 @@
 #include <machinarium/socket.h>
 #include <tests/odyssey_test.h>
 
+#ifdef HAVE_IO_URING
+#include <liburing.h>
+#include <machinarium/uring_loop.h>
+#include <machinarium/zpq_stream.h>
+#endif
+
 struct transport {
 	size_t bytes_read;
 	size_t bytes_written;
@@ -54,15 +60,15 @@ static ssize_t transport_write(mm_bio_t *bio, const void *buf, size_t size,
 	return rc;
 }
 
-static mm_io_t *open_peer(int fd)
+static mm_io_t *open_peer(int fd, int (*attach)(mm_io_t *))
 {
 	mm_io_t *io = mm_io_create();
 	test(io != NULL);
 	io->is_unix_socket = 1;
 	test(mm_io_socket_set(io, fd) == 0);
 	test(mm_socket_set_nonblock(fd, 1) == 0);
-	test(mm_io_attach(io) == 0);
 	io->connected = 1;
+	test(attach(io) == 0);
 	return io;
 }
 
@@ -79,14 +85,32 @@ static void server_handshake(void *arg)
 	server->done = 1;
 }
 
+static void handshake_peers(mm_io_t *server, machine_tls_t *server_tls,
+			    mm_io_t *client, machine_tls_t *tls)
+{
+	server->accepted = 1;
+	test(server_tls != NULL && tls != NULL);
+	test(machine_tls_set_cert_file(server_tls,
+				       "./machinarium/server.crt") == 0);
+	test(machine_tls_set_key_file(server_tls, "./machinarium/server.key") ==
+	     0);
+	struct server_handshake handshake = { .io = server, .tls = server_tls };
+	int id = machine_coroutine_create(server_handshake, &handshake);
+	test(id != -1);
+	test(machine_tls_set_ca_file(tls, "./machinarium/ca.crt") == 0);
+	test(mm_io_set_tls(client, tls, 5000) == 0);
+	if (!handshake.done) {
+		test(machine_join(id) == 0);
+	}
+}
+
 static void test_exchange(void *arg)
 {
 	(void)arg;
 	int fds[2];
 	test(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
-	mm_io_t *server = open_peer(fds[0]);
-	mm_io_t *client = open_peer(fds[1]);
-	server->accepted = 1;
+	mm_io_t *server = open_peer(fds[0], mm_io_attach);
+	mm_io_t *client = open_peer(fds[1], mm_io_attach);
 
 	struct transport transport = { 0 };
 	mm_bio_methods_t methods = mm_bio_socket_methods;
@@ -97,21 +121,8 @@ static void test_exchange(void *arg)
 	mm_bio_push(&client->bio, &probe);
 
 	machine_tls_t *server_tls = machine_tls_create();
-	test(server_tls != NULL);
-	test(machine_tls_set_cert_file(server_tls,
-				       "./machinarium/server.crt") == 0);
-	test(machine_tls_set_key_file(server_tls, "./machinarium/server.key") ==
-	     0);
-	struct server_handshake handshake = { .io = server, .tls = server_tls };
-	int id = machine_coroutine_create(server_handshake, &handshake);
-	test(id != -1);
 	machine_tls_t *tls = machine_tls_create();
-	test(tls != NULL);
-	test(machine_tls_set_ca_file(tls, "./machinarium/ca.crt") == 0);
-	test(mm_io_set_tls(client, tls, 5000) == 0);
-	if (!handshake.done) {
-		test(machine_join(id) == 0);
-	}
+	handshake_peers(server, server_tls, client, tls);
 	test(transport.bytes_read > 0);
 	test(transport.bytes_written > 0);
 
@@ -184,3 +195,74 @@ void machinarium_test_tls_socket_bio(void)
 	test(machine_wait(id) == 0);
 	machinarium_free();
 }
+
+#ifdef HAVE_IO_URING
+static int flush_wait(mm_io_t *io)
+{
+	mm_io_set_deadline(io, 5000);
+	int rc;
+	while ((rc = mm_io_flush(io)) < 0 &&
+	       machine_errno_retryable(machine_errno())) {
+		test(mm_io_wait_deadline(io) == 0);
+	}
+	return rc;
+}
+
+static void uring_tls_exchange(void *arg)
+{
+	(void)arg;
+	int fds[2];
+	test(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+	mm_io_t *server = open_peer(fds[0], mm_io_attach_uring);
+	mm_io_t *client = open_peer(fds[1], mm_io_attach_uring);
+	machine_tls_t *server_tls = machine_tls_create();
+	machine_tls_t *tls = machine_tls_create();
+	handshake_peers(server, server_tls, client, tls);
+
+	char algorithms[MM_ZPQ_MAX_ALGORITHMS];
+	mm_zpq_get_supported_algorithms(algorithms);
+	if (algorithms[0]) {
+		test(mm_io_set_compression(client, algorithms[0]) == 0);
+		test(mm_io_set_compression(server, algorithms[0]) == 0);
+	}
+
+	mm_bio_uring_t *owner = mm_uring_poll_owner(mm_self->loop.poll);
+	struct io_uring_sq *sq = &owner->ring->sq;
+	unsigned tail = sq->sqe_tail;
+	const char payload[] = "payload through TLS";
+	test(mm_io_write(client, payload, sizeof(payload), NULL) ==
+	     sizeof(payload));
+	test(mm_io_write_pending(client) > 0);
+	test(mm_io_flush(client) == -1 && machine_errno() == EAGAIN);
+	test(flush_wait(client) == 0 && mm_io_write_pending(client) == 0);
+	/* A TLS 1.3 server may send session tickets in the same batch. */
+	for (; tail != sq->sqe_tail; tail++) {
+		struct io_uring_sqe *sqe = &sq->sqes[tail & *sq->kring_mask];
+		if (sqe->opcode == IORING_OP_SEND && sqe->fd == client->fd) {
+			break;
+		}
+	}
+	test(tail != sq->sqe_tail);
+	machine_msg_t *msg = mm_io_read_msg(server, sizeof(payload), 5000);
+	test(msg != NULL &&
+	     memcmp(machine_msg_data(msg), payload, sizeof(payload)) == 0);
+	test(shutdown(server->fd, SHUT_RD) == 0);
+	test(mm_io_write_msg(client, msg, 5000) == -1 &&
+	     machine_errno() == EPIPE);
+	test(mm_io_flush(client) == -1 && machine_errno() == EPIPE);
+
+	test(mm_io_close(client) == 0 && mm_io_close(server) == 0);
+	mm_io_free(client);
+	mm_io_free(server);
+	machine_tls_free(tls);
+	machine_tls_free(server_tls);
+}
+
+void machinarium_test_uring_tls_socket_bio(void)
+{
+	test(machinarium_init() == 0);
+	int64_t id = mm_machine_create_uring("tls", uring_tls_exchange, NULL);
+	test(id != -1 && machine_wait(id) == 0);
+	machinarium_free();
+}
+#endif
