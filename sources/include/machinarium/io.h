@@ -160,6 +160,8 @@ ssize_t mm_io_read(mm_io_t *, void *, size_t);
  * The explicitly attached uring socket accepts one message writer at a
  * time. After a failed message with partial or unknown progress, writes
  * on that connection fail with ECANCELED to prevent replaying a prefix.
+ * With a zero timeout, an idle plain uring socket accepts an empty message
+ * and reports ETIMEDOUT for a nonempty one before queuing any SEND.
  */
 machine_msg_t *mm_io_read_msg(mm_io_t *, size_t, uint32_t time_ms);
 int mm_io_write_msg(mm_io_t *, machine_msg_t *, uint32_t time_ms);

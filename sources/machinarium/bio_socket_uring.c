@@ -494,32 +494,6 @@ int mm_bio_socket_uring_detach(mm_io_t *io)
 	return 0;
 }
 
-/* With no time to wait for a CQE, preserve the immediate socket attempt. */
-static int mm_bio_write_msg_now(mm_io_t *io, const char *data, size_t size)
-{
-	size_t sent = 0;
-	while (sent < size) {
-		ssize_t n = send(io->fd, data + sent, size - sent,
-				 MSG_DONTWAIT | MSG_NOSIGNAL);
-		if (n > 0) {
-			sent += n;
-			continue;
-		}
-		int error = n < 0 ? errno : EPIPE;
-		if (sent) {
-			io->uring_write = MM_WRITE_INCOMPLETE;
-		}
-		if (machine_errno_retryable(error)) {
-			error = ETIMEDOUT;
-		} else {
-			io->connected = 0;
-		}
-		mm_errno_set(error);
-		return -1;
-	}
-	return 0;
-}
-
 int mm_bio_socket_uring_write_msg(mm_io_t *io, machine_msg_t *msg,
 				  uint32_t timeout)
 {
@@ -530,10 +504,11 @@ int mm_bio_socket_uring_write_msg(mm_io_t *io, machine_msg_t *msg,
 	if (size == 0) {
 		return 0;
 	}
-	const char *data = machine_msg_data(msg);
 	if (timeout == 0) {
-		return mm_bio_write_msg_now(io, data, size);
+		mm_errno_set(ETIMEDOUT);
+		return -1;
 	}
+	const char *data = machine_msg_data(msg);
 	mm_uring_socket_t *socket = io->bio->state;
 	mm_bio_send_t *send = &socket->send;
 	const size_t cap = size < 16 * 1024 ? size : 16 * 1024;

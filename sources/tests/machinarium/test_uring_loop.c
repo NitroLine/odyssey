@@ -1,10 +1,7 @@
-#include <fcntl.h>
 #include <liburing.h>
-#include <signal.h>
 #include <machinarium/bio.h>
 #include <machinarium/eventfd.h>
 #include <machinarium/machine.h>
-#include <machinarium/socket.h>
 #include <machinarium/uring_loop.h>
 #include <tests/odyssey_test.h>
 
@@ -413,60 +410,32 @@ static int write_byte(mm_io_t *io, uint32_t timeout)
 	return mm_io_write_msg(io, msg, timeout);
 }
 
-static void zero_timeout_on_blocking_socket(void *arg)
-{
-	int *fd = arg;
-	struct drain_socket drain = { fd[1], fill_socket(fd[0]) };
-	test(mm_socket_set_nonblock(fd[0], 0) == 0);
-	mm_io_t *io = attach_reader(fd[0]);
-	test(write_byte(io, 0) == -1 && machine_errno() == ETIMEDOUT);
-	test(mm_io_connected(io));
-	int flags = fcntl(fd[0], F_GETFL);
-	test(flags >= 0 && !(flags & O_NONBLOCK));
-	drain_socket(&drain);
-	test(write_byte(io, 0) == 0);
-	char byte;
-	test(read(fd[1], &byte, 1) == 1 && byte == 'x');
-
-	/* The test runner ignores SIGPIPE. Exercise the caller's default disposition. */
-	test(shutdown(fd[1], SHUT_RD) == 0);
-	struct sigaction saved, dfl = { .sa_handler = SIG_DFL };
-	sigemptyset(&dfl.sa_mask);
-	sigset_t pipe, saved_mask;
-	sigemptyset(&pipe);
-	sigaddset(&pipe, SIGPIPE);
-	test(sigaction(SIGPIPE, &dfl, &saved) == 0);
-	test(pthread_sigmask(SIG_UNBLOCK, &pipe, &saved_mask) == 0);
-	test(write_byte(io, 0) == -1 && machine_errno() == EPIPE);
-	test(sigaction(SIGPIPE, &saved, NULL) == 0);
-	test(pthread_sigmask(SIG_SETMASK, &saved_mask, NULL) == 0);
-	test(!mm_io_connected(io));
-	test(mm_io_close(io) == 0);
-	mm_io_free(io);
-}
-
 static void explicit_message_send(void *arg)
 {
 	int *fd = arg;
 	mm_io_t *io = attach_reader(fd[0]);
-	struct io_uring_sq *sq =
-		&mm_uring_poll_owner(mm_self->loop.poll)->ring->sq;
+	mm_bio_uring_t *owner = mm_uring_poll_owner(mm_self->loop.poll);
+	struct io_uring_sq *sq = &owner->ring->sq;
 	/* Submit the machine's service subscriptions before observing this write. */
 	machine_sleep(0);
 	unsigned tail = sq->sqe_tail;
-	test(write_byte(io, 2000) == 0);
 	char byte;
+	test(write_byte(io, 0) == -1 && machine_errno() == ETIMEDOUT);
+	machine_msg_t *empty = machine_msg_create(0);
+	test(empty != NULL && mm_io_write_msg(io, empty, 0) == 0);
+	test(owner->outstanding == 0 && mm_list_empty(&owner->deferred));
+	test(sq->sqe_tail == tail);
+	test(recv(fd[1], &byte, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+
+	test(write_byte(io, 2000) == 0);
 	test(read(fd[1], &byte, 1) == 1 && byte == 'x');
 	test(sq->sqe_tail == tail + 1);
 	test(sq->sqes[tail & *sq->kring_mask].opcode == IORING_OP_SEND);
-	test(write_byte(io, 0) == 0);
-	test(sq->sqe_tail == tail + 1);
-	test(read(fd[1], &byte, 1) == 1 && byte == 'x');
 
-	/* An upper BIO keeps control of its writes. This one buffers 'x'. */
+	/* An upper BIO can still buffer 'x' with a zero timeout. */
 	test(mm_io_buf_enable(io, 128, 128) == 0);
 	tail = sq->sqe_tail;
-	test(write_byte(io, 2000) == 0);
+	test(write_byte(io, 0) == 0);
 	test(sq->sqe_tail == tail);
 	test(read(fd[1], &byte, 1) == -1 && errno == EAGAIN);
 	test(mm_io_flush(io) == 0);
@@ -774,7 +743,6 @@ static void run_machine(machine_coroutine_t entry)
 void machinarium_test_uring_loop(void)
 {
 	test(machinarium_init() == 0);
-	run_machine(zero_timeout_on_blocking_socket);
 	run_machine(explicit_message_send);
 	run_machine(send_under_backpressure);
 	run_machine(timeout_before_send_progress);
