@@ -7,6 +7,7 @@
 #include <errno.h>
 
 #include <machinarium/machinarium.h>
+#include <machinarium/bio.h>
 #include <machinarium/io.h>
 #include <machinarium/socket.h>
 #include <machinarium/machine.h>
@@ -15,7 +16,7 @@ MACHINE_API int mm_io_bind(mm_io_t *obj, struct sockaddr *sa, int flags)
 {
 	mm_io_t *io = mm_cast(mm_io_t *, obj);
 	mm_errno_set(0);
-	if (io->connected) {
+	if (io->connected || mm_bio_socket_transport_attached(io)) {
 		mm_errno_set(EINPROGRESS);
 		return -1;
 	}

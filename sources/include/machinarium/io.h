@@ -66,8 +66,12 @@ struct mm_io {
 	int attached;
 #ifdef HAVE_IO_URING
 	mm_machine_t *recv_machine;
-	/* Only RECV completions signal this condition. It has no peers. */
-	mm_cond_t recv_cond;
+	/* A failed whole-message write cannot report a partial byte count. */
+	enum {
+		MM_WRITE_IDLE,
+		MM_WRITE_MESSAGE,
+		MM_WRITE_INCOMPLETE
+	} uring_write;
 #endif
 	int is_unix_socket;
 	int is_eventfd;
@@ -134,6 +138,8 @@ static inline int mm_io_check_peer(mm_io_t *io)
 }
 
 mm_io_t *mm_io_create(void);
+/* Close or successfully detach a uring socket first. On the owning worker,
+ * mm_io_free leaves an attached handle intact and sets EBUSY. */
 void mm_io_free(mm_io_t *);
 
 int mm_io_socket_set(mm_io_t *, int);
@@ -151,6 +157,11 @@ ssize_t mm_io_read(mm_io_t *, void *, size_t);
  *
  * mm_io_write_msg writes the whole message and frees it.
  * mm_io_write_msg_no_free leaves the message intact.
+ * The explicitly attached uring socket accepts one message writer at a
+ * time. After a failed message with partial or unknown progress, writes
+ * on that connection fail with ECANCELED to prevent replaying a prefix.
+ * With a zero timeout, an idle plain uring socket accepts an empty message
+ * and reports ETIMEDOUT for a nonempty one before queuing any SEND.
  */
 machine_msg_t *mm_io_read_msg(mm_io_t *, size_t, uint32_t time_ms);
 int mm_io_write_msg(mm_io_t *, machine_msg_t *, uint32_t time_ms);

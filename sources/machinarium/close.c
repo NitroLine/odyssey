@@ -33,10 +33,12 @@ int mm_io_close(mm_io_t *obj)
 	 */
 	(void)mm_bio_flush(io->bio);
 	/* Detach the socket transport before the fd can be reused. */
+#ifdef HAVE_IO_URING
+	mm_bio_socket_uring_close(&io->bio_slots[MM_BIO_SOCKET]);
+#else
 	mm_bio_free(&io->bio_slots[MM_BIO_SOCKET]);
-	int rc;
-	rc = close(io->fd);
-	if (rc == -1) {
+#endif
+	if (io->fd != -1 && close(io->fd) == -1) {
 		mm_errno_set(errno);
 	}
 	io->connected = 0;
